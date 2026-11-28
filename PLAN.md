@@ -165,6 +165,17 @@ backtracking/retry loop (`max_attempts = 20000`).
 * `PUT /api/draw/{token}/wishlist`: (Public via UUID)
   * Body: `{"wishlist": str}`. Updates wishlist for the participant matching token (allows
     updating gift ideas even after the draw is locked).
+* `POST /api/draw/{token}/images`: (Public via UUID — this participant's own wishlist only)
+  * Body: `{"image": str}` — one image, base64 on the wire, raw bytes in the database. Format from
+    magic bytes, at most `MAX_IMAGE_BYTES` (8 MB) per image and `MAX_IMAGES` (10) per person.
+  * Returns `{"status": "OK", "image": {"id": int, "content_type": str}, "images": [...]}`.
+* `GET /api/draw/{token}/images/{image_id}`: (Public via UUID)
+  * The bytes of one photo — either the reader's own, or a photo of a person the reader was assigned
+    to give to. Anything else is the same 404 as a photo that does not exist. `Cache-Control:
+    no-store`, `X-Content-Type-Options: nosniff`, content type from the sniffed bytes.
+* `DELETE /api/draw/{token}/images/{image_id}`: (Public via UUID — own photos only)
+  * Removes one photo and returns the remaining list. Deleting a participant or a draw removes its
+    photos explicitly.
 
 ## 6. Single-Page Frontend Requirements (static/index.html)
 
@@ -317,7 +328,8 @@ codes); the additions below only narrow what an attacker or a mistake can do.
 | Password riding on every admin request | `POST /api/admin/login` also issues a short-lived HMAC-SHA256 session token (12 h default, signed with `SESSION_SECRET`, else PBKDF2 over the admin password). Admin routes accept either the spec header or `Authorization: Bearer`; `POST /api/admin/logout` revokes server-side. The frontend stores the **token**, not the password. |
 | Referrer leakage of `/?t=<uuid>` | `Referrer-Policy: no-referrer`, `<meta name="referrer" content="no-referrer">`, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and a CSP that pins the CDNs. |
 | CDN supply-chain XSS | CSP restricts scripts to `cdn.tailwindcss.com` / `cdn.jsdelivr.net` (Alpine compiles expressions, hence `unsafe-eval`), styles to the same origins plus inline (Tailwind Play + Alpine `:style` bindings), with `base-uri 'self'`, `form-action 'none'`, `object-src 'none'`. |
-| Unbounded text stored in the DB | Pydantic length caps: name 80, family group 60, wishlist 1000, event title 120, budget note 500. The frontend mirrors them with live counters so the user never hits a 422 blind. |
+| Unbounded text stored in the DB | Pydantic length caps: name 80, family group 60, wishlist 2000, event title 120, budget note 500. The frontend mirrors them with live counters so the user never hits a 422 blind. |
+| Wishlist photos (upload abuse, stored XSS, decompression bombs, cross-family reading) | Photos are accepted only on the participant's own route, at most 10 per person, one per request. The format is decided by magic bytes (PNG/JPEG/GIF/WebP — never SVG or anything that could carry script), the base64 is decoded strictly, and the declared pixels are checked (≤ 40 MP, ≤ 30 000 per side) before the bytes are stored, so a 64 KB file that would decode to 12 GB is refused. Bodies are capped at 8 MB per image (12 MB on the wire for that one route; every other route keeps the 16 KB ceiling). The bytes are stored as a BLOB and served by a route that re-checkes the pairing on every request with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`; the console sees `image_count` and has no route to the bytes. On display the wishlist text is escaped before any markup is added, so a `<script>` typed by a relative stays text. |
 | Two concurrent draws / torn write | Draws and resets are serialised by a process lock and each runs inside one SQLite transaction; a rejected draw writes nothing. |
 | Accidentally re-drawing a locked event (invalidating links people already opened) | `POST /api/admin/draw` on a locked event → **409** ("reset first"), and the organizer must confirm the lock in the UI. |
 | Blind debugging | Requests are logged (method, path, status, latency, client IP, bucket) and login/draw/reset/logout events are logged without secrets. Client IP only honours `X-Forwarded-For` when `TRUST_PROXY=1` (behind Traefik). |
