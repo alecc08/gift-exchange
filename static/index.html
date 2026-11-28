@@ -205,6 +205,48 @@
        Same information, one line, no overlap with the cell next to it. */
     .chip-time { display: none; }
   }
+
+  /* ---------------- wishlist: the text a relative actually types ----------------
+     A wishlist is free text written by a person in a hurry: several lines, dashes, and a link to the
+     thing they mean. It used to be one grey lump, because it was stored as one string and printed as
+     one string. The lines are the person's own formatting, so they are kept — and everything here
+     breaks long URLs instead of letting them push the card wider, which is the difference between a
+     readable list and a page you have to scroll sideways. */
+  .wish { font-size: .875rem; line-height: 1.55; color: #3f5750; overflow-wrap: anywhere; }
+  .wish-line { margin: .1rem 0; }
+  .wish-bullet { display: flex; gap: .5rem; margin: .2rem 0; }
+  .wish-bullet::before { content: '•'; color: #c79a3b; flex: none; font-weight: 700; }
+  .wish a { color: #1f5340; text-decoration: underline; text-underline-offset: 2px;
+            text-decoration-color: rgba(199,154,59,.75); }
+  .wish a:hover { color: #143c2e; text-decoration-color: #c79a3b; }
+
+  /* ---------------- wishlist photos ----------------
+     Square thumbs at a fixed size, because a wishlists's pictures are evidence, not a gallery: the
+     giver wants to see all ten at a glance and tap one only when they need the detail. `object-fit`
+     keeps every phone orientation honest without a server-side crop. */
+  .shots { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
+  .shot { position: relative; width: 4.75rem; height: 4.75rem; border-radius: .85rem; overflow: hidden;
+          background: #f1efe9; ring: none; border: 1px solid rgba(20,60,46,.10); padding: 0; }
+  .shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .shot-large { width: 100%; max-width: 34rem; height: auto; max-height: 68vh; object-fit: contain;
+                border-radius: 1rem; background: #f1efe9; }
+  .shot-remove { position: absolute; top: .2rem; right: .2rem; width: 1.35rem; height: 1.35rem;
+                 display: grid; place-items: center; border-radius: 999px; color: #fff;
+                 background: rgba(20,60,46,.72); backdrop-filter: blur(2px); }
+  .shot-remove:hover { background: #a52a20; }
+  .shot-add { display: grid; place-items: center; gap: .15rem; width: 4.75rem; height: 4.75rem;
+              border: 1.5px dashed rgba(20,60,46,.28); border-radius: .85rem; color: #4f6a5f;
+              background: rgba(20,60,46,.03); font-size: .65rem; text-align: center; }
+  .shot-add:hover:not(:disabled) { border-color: #c79a3b; color: #1f5340; background: rgba(199,154,59,.10); }
+  .dropzone { margin-top: .6rem; border: 1.5px dashed rgba(20,60,46,.22); border-radius: 1rem;
+              padding: .8rem 1rem; background: rgba(20,60,46,.02); }
+  .dropzone.picking { border-color: #c79a3b; background: rgba(199,154,59,.10); }
+
+  /* The full-size view. A photo of the gift somebody wants is worth opening properly — at thumbnail
+     size a model number is unreadable — and it has to close on a tap anywhere, on Escape, and on a
+     click outside, because a phone has no other way out. */
+  .lightbox { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
+              padding: 1rem; background: rgba(20,60,46,.78); backdrop-filter: blur(3px); }
 </style>
 </head>
 <body class="font-sans text-pine-800 min-h-screen grain" x-data="giftExchange()" x-init="boot()">
@@ -272,6 +314,13 @@
     <symbol id="i-mail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z"/>
       <path d="M3 7l9 6l9 -6"/>
+    </symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 8a2 2 0 0 1 2 -2h2l1.5 -2h7L17 6h2a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2H5a2 2 0 0 1 -2 -2z"/>
+      <circle cx="12" cy="12.5" r="3.2"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+      <path d="M6 6l12 12M18 6L6 18"/>
     </symbol>
   </defs>
 </svg>
@@ -746,6 +795,11 @@
                            they can act on. -->
                       <span x-show="!hasIdeas(p)" x-cloak class="chip bg-gold-100 text-gold-600 mt-1"
                             x-text="t('roster.noIdeas')"></span>
+                      <!-- How many photos that person attached. A count only: the console has never
+                           read a pairing and it does not start reading a photo album now — there is no
+                           route from this table to the bytes, and no `<img>` here that could load them. -->
+                      <span x-show="p.image_count" x-cloak class="chip bg-pine-50 text-pine-600 mt-1"
+                            :title="t('roster.photosHelp')" x-text="t('roster.photos', { n: p.image_count })"></span>
                     </td>
                     <td :data-label="t('roster.role')">
                       <span class="chip" :class="p.role === 'ADULT' ? 'bg-pine-50 text-pine-600' : 'bg-gold-100 text-gold-600'"
@@ -1169,11 +1223,32 @@
                         <span class="chip" :class="a.role === 'ADULT' ? 'bg-pine-50 text-pine-600' : 'bg-gold-100 text-gold-600'"
                               x-text="t('role.' + a.role)"></span>
                       </div>
-                      <p x-show="a.wishlist" x-cloak class="text-sm text-pine-600 mt-2 leading-relaxed">
+                      <!-- Their ideas, as they wrote them. `wishlistHtml` is the one renderer for this
+                           text and it is safe by construction (it escapes first and only then adds the
+                           markup of a line, a bullet or a link) — see the note above its definition and
+                           the guard in tests/test_frontend.py that pins `x-html` to it. -->
+                      <div x-show="a.wishlist" x-cloak class="mt-2">
                         <span class="label block mb-0.5" x-text="t('p.theirWishlist')"></span>
-                        <span x-text="a.wishlist"></span>
-                      </p>
+                        <div class="wish" x-html="wishlistHtml(a.wishlist)"></div>
+                      </div>
                       <p x-show="!a.wishlist" class="text-xs text-pine-600/60 mt-2 italic" x-text="t('p.noWishlist')"></p>
+
+                      <!-- What they photographed: a thumbnail per photo, opened full size on a tap.
+                           The bytes come from the image route, which decides by *this* link whether
+                           this card's person is one of the reader's picks. -->
+                      <template x-if="(a.images || []).length">
+                        <div>
+                          <p class="label block mt-3 mb-1" x-text="t('p.theirPhotos')"></p>
+                          <div class="shots">
+                            <template x-for="shot in a.images" :key="shot.id">
+                              <button type="button" class="shot" :data-shot="shot.id"
+                                      @click="openShot(shot, a.name)" :aria-label="t('p.openPhoto')">
+                                <img :src="shotUrl(shot.id)" :alt="t('p.photoOf', { name: a.name })" loading="lazy">
+                              </button>
+                            </template>
+                          </div>
+                        </div>
+                      </template>
 
                       <!-- Coordination between the households that drew the same person, and only when
                            that happened: with one giver there is nobody to warn, so the block — box and
@@ -1262,7 +1337,86 @@
               <span class="text-[11px] text-pine-600/60 ml-auto"
                     x-text="(wishlistDraft || '').length + '/' + limits.wishlist"></span>
             </div>
+
+            <!-- How the list will look to whoever receives it. Beside the box rather than left to the
+                 imagination, because the formatting is invisible while typing: a relative has to know
+                 that a dash becomes a bullet and a pasted link becomes tappable. Same renderer as the
+                 giver's card, so what is previewed is what is sent. -->
+            <div x-show="wishlistDraft" x-cloak class="mt-3">
+              <p class="label" x-text="t('p.preview')"></p>
+              <div class="wish mt-1 rounded-2xl bg-pine-50/60 ring-1 ring-pine-500/10 px-3.5 py-2.5"
+                   x-html="wishlistHtml(wishlistDraft)"></div>
+            </div>
+
+            <!-- Photos of what they mean. Click to pick, one at a time or several; every picture comes
+                 off the same button. The file dialog is a hidden input because a styled button that
+                 opens it is the only label worth having on a phone. -->
+            <div class="mt-4 pt-4 border-t border-pine-500/10">
+              <div class="flex items-center gap-2 flex-wrap">
+                <p class="label" x-text="t('p.photosTitle')"></p>
+                <span class="chip" :class="shots.length ? 'bg-pine-100 text-pine-700' : 'bg-black/5 text-pine-600/60'"
+                      x-text="t('p.photosCount', { n: shots.length, max: limits.max_images })"></span>
+              </div>
+              <p class="text-xs text-pine-600/75 mt-1"
+                 x-text="t('p.photosHelp', { types: photoTypes, size: photoSizeMb })"></p>
+
+              <div class="dropzone mt-3" :class="uploading ? 'picking' : ''">
+                <div class="flex flex-wrap items-center gap-3">
+                  <button type="button" @click="pickPhotos()" :disabled="busy || !photoRoom"
+                          class="btn btn-quiet px-4 py-2 text-sm" id="photo-pick">
+                    <svg class="w-4 h-4"><use href="#i-camera"/></svg>
+                    <span x-text="shots.length ? t('p.photoAdd') : t('p.photoClickToAdd')"></span>
+                  </button>
+                  <p x-show="uploading" x-cloak class="text-xs text-pine-600 flex items-center gap-1.5">
+                    <svg class="w-3.5 h-3.5 animate-spin"><use href="#i-flake"/></svg>
+                    <span x-text="t('p.photoUploading', { n: uploading })"></span>
+                  </p>
+                  <p x-show="!busy && !uploading && !photoRoom" x-cloak class="text-xs text-gold-600"
+                     x-text="t('p.photoFull', { max: limits.max_images })"></p>
+                </div>
+                <p x-show="photoErrors.length" x-cloak class="mt-2 space-y-1">
+                  <template x-for="problem in photoErrors" :key="problem">
+                    <span class="block text-xs text-holly-700" x-text="problem"></span>
+                  </template>
+                </p>
+                <input type="file" id="photo-input" class="hidden" multiple
+                       :accept="photoAccept" @change="onPhotosPicked($event)"
+                       :aria-label="t('p.photosTitle')">
+              </div>
+
+              <template x-if="shots.length">
+                <div class="shots" id="own-photos">
+                  <template x-for="shot in shots" :key="shot.id">
+                    <div class="shot" :data-shot="shot.id">
+                      <img :src="shotUrl(shot.id)" :alt="t('p.myPhotoAlt')" loading="lazy">
+                      <button type="button" class="shot-remove" :data-shot-remove="shot.id"
+                              @click="removeShot(shot)" :disabled="busy"
+                              :aria-label="t('p.photoRemove')" :title="t('p.photoRemove')">
+                        <svg class="w-3 h-3"><use href="#i-x"/></svg>
+                      </button>
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
           </section>
+    <!-- One full-size view for every photo on this page, whoever wrote it. It closes on a tap on the
+         backdrop, on the close button, and on Escape — `closeShot` is wired to the document keydown in
+         boot() because a phone has no Escape key but a keyboard user has no other way out. -->
+    <div x-show="viewer" x-cloak class="lightbox" @click="closeShot()"
+         role="dialog" aria-modal="true" :aria-label="t('p.photoOf', { name: viewer ? viewer.name : '' })">
+      <figure class="m-0 max-w-full" @click.stop>
+        <img x-show="viewer" x-cloak class="shot-large mx-auto" :data-viewer-src="viewer ? shotUrl(viewer.id) : ''"
+             :src="viewer ? shotUrl(viewer.id) : ''" :alt="t('p.photoOf', { name: viewer ? viewer.name : '' })">
+        <figcaption class="text-center text-sm text-white/85 mt-3"
+                    x-text="viewer ? t('p.photoCaption', { name: viewer.name }) : ''"></figcaption>
+      </figure>
+      <button type="button" @click="closeShot()" class="absolute top-4 right-4 btn btn-quiet px-3 py-2 text-sm"
+              :aria-label="t('p.photoClose')">
+        <svg class="w-4 h-4"><use href="#i-x"/></svg>
+        <span x-text="t('p.photoClose')"></span>
+      </button>
+    </div>
         </div>
       </template>
     </div>
@@ -1516,7 +1670,35 @@ const I18N = {
     'p.noWishlist': 'Pas d’idées écrites — laisse aller ton imagination.',
     'p.myWishlist': 'Ma liste d’idées',
     'p.myWishlistHelp': 'Tu peux la changer n’importe quand, même après le tirage. Ça s’enregistre tout seul.',
-    'p.wishlistPlaceholder': 'Ex. une tuque en laine, des patins, un jeu de société…',
+    'p.wishlistPlaceholder': 'Ex. une tuque en laine, des patins, un jeu de société…\n- un roman policier : exemple.ca/livre\n- des mitaines en laine',
+    'p.preview': 'Aperçu pour la personne qui te gâte',
+    /* Photos: the words and the limits come from the server, so the sentence never promises more
+       than the API will accept. */
+    'p.theirPhotos': 'Ses photos',
+    'p.photosTitle': 'Photos de tes idées',
+    'p.photosCount': '{n} sur {max}',
+    'p.photosHelp': 'Clique pour ajouter des images ({types}), jusqu’à {size} Mo chacune.',
+    'p.photoClickToAdd': 'Cliquer pour ajouter des photos',
+    'p.photoAdd': 'Ajouter des photos',
+    'p.photoUploading': 'Envoi de {n} photo…',
+    'p.photoFull': '{max} photos maximum',
+    'p.photoRemove': 'Retirer cette photo',
+    'p.openPhoto': 'Ouvrir en grand',
+    'p.photoClose': 'Fermer la photo',
+    'p.photoOf': 'Photo de {name}',
+    'p.photoCaption': 'L’idée de {name}, en photo',
+    'p.photoMine': 'Ton propre lien',
+    'p.myPhotoAlt': 'Une de mes photos d’idée cadeau',
+    'p.photoAdded': 'Photo ajoutée',
+    'p.photoRemoved': 'Photo retirée',
+    'p.photoType': 'Format non accepté : envoie un PNG, JPEG, GIF ou WebP.',
+    'p.photoSize': 'Photo trop lourde ({size} Mo maximum).',
+    'p.photoPixels': 'Photo trop grande : renvoie-la plus petite.',
+    'p.photoTooMany': 'Encore {n} photo : la limite est déjà atteinte.',
+    'p.photoFailed': 'La photo n’a pas été ajoutée.',
+    'p.photoGone': 'Cette photo est déjà partie.',
+    'roster.photos': '{n} photo(s)',
+    'roster.photosHelp': 'Le nombre de photos jointes à ses idées. Les images elles-mêmes ne s’ouvrent pas ici.',
     'p.save': 'Enregistrer',
     'p.unsaved': 'Pas enregistré',
     'p.savedAt': 'Enregistré {at}',
@@ -1778,7 +1960,33 @@ const I18N = {
     'p.noWishlist': 'No wishlist notes — let your imagination run.',
     'p.myWishlist': 'My wishlist',
     'p.myWishlistHelp': 'You can edit it any time, even after the draw. It saves automatically.',
-    'p.wishlistPlaceholder': 'e.g. a crime novel, felt pens, a navy jumper…',
+    'p.wishlistPlaceholder': 'e.g. a crime novel, felt pens, a navy jumper…\n- a detective novel: https://example.com/book\n- wool mittens',
+    'p.preview': 'Preview for whoever is shopping for you',
+    'p.theirPhotos': 'Their photos',
+    'p.photosTitle': 'Photos of your ideas',
+    'p.photosCount': '{n} of {max}',
+    'p.photosHelp': 'Click to add pictures ({types}), up to {size} MB each.',
+    'p.photoClickToAdd': 'Click to add photos',
+    'p.photoAdd': 'Add photos',
+    'p.photoUploading': 'Uploading {n} photo…',
+    'p.photoFull': '{max} photos maximum',
+    'p.photoRemove': 'Remove this photo',
+    'p.openPhoto': 'Open full size',
+    'p.photoClose': 'Close photo',
+    'p.photoOf': 'Photo from {name}',
+    'p.photoCaption': '{name}’s idea, photographed',
+    'p.photoMine': 'Your own link',
+    'p.myPhotoAlt': 'One of my gift-idea photos',
+    'p.photoAdded': 'Photo added',
+    'p.photoRemoved': 'Photo removed',
+    'p.photoType': 'That format is not accepted: send a PNG, JPEG, GIF or WebP.',
+    'p.photoSize': 'That photo is too heavy ({size} MB maximum).',
+    'p.photoPixels': 'That photo is too large: send a smaller one.',
+    'p.photoTooMany': '{n} more photo: the limit is already reached.',
+    'p.photoFailed': 'The photo was not added.',
+    'p.photoGone': 'That photo is already gone.',
+    'roster.photos': '{n} photo(s)',
+    'roster.photosHelp': 'How many photos they attached to their ideas. The pictures themselves do not open here.',
     'p.save': 'Save',
     'p.unsaved': 'Not saved',
     'p.savedAt': 'Saved {at}',
@@ -1808,7 +2016,7 @@ const I18N = {
 };
 
 /* ------------------------------- app ------------------------------- */
-const DEFAULT_LIMITS = { name: 80, family_group: 60, group_key: 60, wishlist: 1000, note: 300, email: 320, event_title: 120, budget_note: 500, max_quota: 10, default_password: false };
+const DEFAULT_LIMITS = { name: 80, family_group: 60, group_key: 60, wishlist: 2000, note: 300, email: 320, event_title: 120, budget_note: 500, max_quota: 10, default_password: false, max_images: 10, max_image_bytes: 8000000, max_pixels: 40000000, max_side: 30000, image_types: ['image/gif', 'image/jpeg', 'image/png', 'image/webp'] };
 
 /* SQLite hands back 0/1 for the checkbox preferences and the checkboxes want real booleans.
    Coerced on the way in, for both the live copy and the saved copy, otherwise rulesDirty
@@ -1850,6 +2058,10 @@ function giftExchange() {
 
     participant: null, data: { status: '', assignments: [] }, pError: false,
     revealed: false, burstOn: false, wishlistDraft: '', savedWishlist: '', savedAt: null,
+    /* The person's own photos, as the server last listed them, plus the state of the upload widget.
+       `uploading` counts files in flight so a poll cannot repaint the strip mid-upload and make a
+       thumbnail the relative is waiting for disappear. */
+    shots: [], uploading: 0, photoErrors: [], viewer: null,
     copiedList: false, poll: null,
     burst: [],
     /* The coordination notes, keyed by the pick's position on this page: `plans[i]` is the draft in
@@ -2053,6 +2265,12 @@ function giftExchange() {
     /* ---------- boot ---------- */
     async boot() {
       document.documentElement.lang = this.locale();
+      /* Escape closes the full-size photo. The listener sits on the document because the lightbox is
+         not a focused widget: a keyboard user gets out the way they expect without the page growing a
+         tab stop it did not have. */
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && this.viewer) this.viewer = null;
+      });
       this.burst = Array.from({ length: 14 }, (_unused, i) => {
         const angle = (i / 14) * Math.PI * 2 + Math.random() * 0.4;
         const distance = 90 + Math.random() * 90;
@@ -2165,6 +2383,16 @@ function giftExchange() {
         const seconds = parseInt(response.headers?.get?.('retry-after') || '30', 10);
         return this.t('err.rateLimited', { s: Number.isFinite(seconds) ? seconds : 30 });
       }
+      // The photo refusals first. They are the one place a 413 carries a specific, actionable reason
+      // (a smaller picture, fewer pictures), and the generic "body too large" below would hide it.
+      if (detail.includes('too many images')) return this.t('p.photoFull', { max: this.limits.max_images });
+      if (detail.includes('too many pixels')) return this.t('p.photoPixels');
+      if (detail.includes('image is too large')) return this.t('p.photoSize', { size: this.photoSizeMb });
+      if (detail.includes('not a supported image')) return this.t('p.photoType');
+      if (detail.includes('Image not found')) return this.t('p.photoGone');
+      // The wire limit, shared by every route: the photo upload is the only place a family is likely
+      // to hit it, and the sentence there is the same one the generic 413 below already answers.
+      if (detail.includes('Request body too large')) return this.t('err.tooLarge');
       if (response.status === 413) return this.t('err.tooLarge');
       // The two email 503s first: the generic one below would otherwise mask them and tell the
       // organizer about the admin password when the problem is the mail setup.
@@ -2564,6 +2792,10 @@ function giftExchange() {
         this.wishlistDraft = fresh;
         this.savedWishlist = fresh;
       }
+      /* The photos, same courtesy as the text: never replace what the person is in the middle of
+         uploading, but otherwise the server's list is the truth, and the 25 s poll is what shows a
+         photo that was added from another device. */
+      if (!this.uploading) this.shots = response.body.participant.images || [];
       if (response.body.event_title) document.title = response.body.event_title;
       if (wasPending && response.body.status === 'READY') this.toast(this.t('p.readyTease'), 'info');
       this.schedulePoll();
@@ -2652,6 +2884,236 @@ function giftExchange() {
       if (!response.ok) { this.toast(this.errorText(response, 'err.unknown'), 'error'); return; }
       this.savedWishlist = this.wishlistDraft;
       this.savedAt = new Date().toISOString();
+    },
+
+    /* ---------- the wishlist, as a relative actually writes it ----------
+       `wishlistHtml` is the only place in this page that turns stored text into markup, and it is
+       safe by construction rather than by filtering:
+
+       * the text is cut into lines and every piece of their writing is HTML-escaped **before**
+         anything is added to it, so a typed `<`, a `<script>` or a stray quote is only ever a
+         character;
+       * the only markup it can add is a line, a bullet and an `<a>`; an `<a>` can only come from a
+         match on `http(s)://`, `www.`, an e-mail address or a host whose TLD is on the list below,
+         so `javascript:`, `data:` and friends are never link candidates and stay escaped text;
+       * the href is re-checked by `safeHref` before it becomes clickable, so a candidate has to
+         satisfy two independent rules.
+
+       Its output is the only `x-html` in this file; tests/test_frontend.py fails if a second one
+       appears, and tests/test_screenshots.py loads the page and asserts that a hostile wishlist
+       produces no live element. */
+    escapeHtml(value) {
+      return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    },
+    // Everything up to the first space, then `trimUrl` takes the sentence punctuation back off: a URL
+    // with a query string is the normal case (an Amazon or eBay link always has one), and cutting it at
+    // the `?` would break the link the feature exists to make.
+    LINK_RE: /(?:https?:\/\/|www\.)[^\s<>"'`]+|[^\s@]+@[^\s@]+\.[^\s@]{2,}|[a-z0-9]([a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(?::\d{2,5})?(?:\/[^\s<>"']*)?/gi,
+    TLD_OK: new Set(('com org net int edu gov mil info biz name pro app dev shop store site online '
+                     + 'tech xyz live life world group team best fun club network email agency studio '
+                     + 'ca us uk de fr be ch at ie es it pt nl lu se no dk fi pl cz gr hu ro ru ua tr '
+                     + 'mx co br ar cl pe ve ec cu uy py bo cr pa do gt pr cu au nz fj to ws fm in pk '
+                     + 'bd lk sg my th vn ph id hk tw jp kr cn sa ae il za ng ke eg ma tn jobs news').split(' ')),
+    safeHref(href) {
+      // Two independent checks: an http(s) origin, and no scheme-relative or credential tricks in
+      // what follows it. Anything else is not a link, however much it looks like one.
+      if (!/^https?:\/\//i.test(href) || /[\\\s]/.test(href) || /^https?:\/\/[^/?#@]*@/i.test(href)) return '';
+      return href;
+    },
+    linkLabel(url) {
+      const bare = url.replace(/^https?:\/\//i, '');
+      return bare.length > 42 ? bare.slice(0, 36) + '…' : bare;
+    },
+    anchor(url, label) {
+      const href = this.safeHref(url);
+      if (!href) return this.escapeHtml(label);
+      return `<a href="${this.escapeHtml(href)}" target="_blank" rel="nofollow noopener noreferrer" `
+        + `title="${this.escapeHtml(href)}">${this.escapeHtml(label)}</a>`;
+    },
+    mailto(address) {
+      return `<a href="mailto:${this.escapeHtml(address)}" rel="noopener nofollow">`
+        + `${this.escapeHtml(address)}</a>`;
+    },
+
+    hostCandidate(host) {
+      const label = String(host).split('/')[0].split(':')[0].toLowerCase();
+      if (!label.includes('.')) return false;
+      const tld = label.split('.').pop();
+      // Every country code is two letters, so those are accepted as a class; anything longer has to be
+      // on the list. Without the list, "un.ordinateur" and "Noël.2026" become links, which is how this
+      // feature starts annoying the people it was built for.
+      return /^[a-z]{2}$/.test(tld) || this.TLD_OK.has(tld);
+    },
+    trimUrl(found) {
+      // The sentence's punctuation is not part of the link: "voici le lien https://x.ca/l." has to
+      // leave the period out of the href, or the relative lands on a 404. A closing parenthesis is
+      // kept only when the URL opened one, which is the difference between a Wikipedia link and a
+      // sentence that ends in one.
+      let url = String(found), tail = '';
+      const junk = /[.,;:!?'"»”’««]+$/;
+      while (junk.test(url)) tail = url.slice(-1) + tail, url = url.replace(junk, '');
+      if (url.endsWith(')') && !url.includes('(')) tail = ')' + tail, url = url.slice(0, -1);
+      return [url, tail];
+    },
+    linkify(text) {
+      // One scan over the raw line: whatever sits between two matches is escaped exactly as written,
+      // and a match becomes an anchor only after safeHref. Nothing else can produce markup here.
+      const source = String(text || '');
+      const pattern = this.LINK_RE;
+      pattern.lastIndex = 0;
+      let out = '', cursor = 0, match;
+      while ((match = pattern.exec(source)) !== null) {
+        out += this.escapeHtml(source.slice(cursor, match.index));
+        const found = match[0];
+        const [url, tail] = this.trimUrl(found);
+        // Order matters: a URL wins over an e-mail, because a URL may legitimately carry an `@` in its
+        // path and an e-mail never starts with a scheme.
+        if (!url) out += this.escapeHtml(found);
+        else if (/^https?:\/\//i.test(url)) out += this.anchor(url, this.linkLabel(url)) + this.escapeHtml(tail);
+        else if (/^www\./i.test(url) || this.hostCandidate(url)) {
+          out += this.anchor('https://' + url, this.linkLabel(url)) + this.escapeHtml(tail);
+        } else if (/@/.test(url)) out += this.mailto(url) + this.escapeHtml(tail);
+        else out += this.escapeHtml(found);
+        cursor = match.index + found.length;
+      }
+      return out + this.escapeHtml(source.slice(cursor));
+    },
+
+    wishlistHtml(text) {
+      // Lines and bullets are the writer's own formatting, so they survive; the empty ones are the
+      // writer's spacing, capped at one blank line so a wall of returns stays readable.
+      const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      while (lines.length && !lines[0].trim()) lines.shift();
+      const out = [];
+      let blank = false;
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) { blank = true; continue; }
+        if (blank && out.length) out.push('<div class="wish-line">&nbsp;</div>');
+        blank = false;
+        // A dash means a bullet; the dash itself goes away because the CSS dot replaces it. A number
+        // means an ordered list and stays, because "1. le jeu, 2. le livre" is information.
+        const symbolic = /^[-*•–]\s+/;
+        const numbered = /^\d+[.)]\s+/;
+        const bullet = symbolic.test(line) || numbered.test(line);
+        const body = this.linkify(bullet && symbolic.test(line) ? line.replace(symbolic, '') : line);
+        out.push(bullet ? `<div class="wish-bullet"><span>${body}</span></div>`
+                        : `<div class="wish-line">${body}</div>`);
+      }
+      return out.join('');
+    },
+
+    /* ---------- wishlist photos ----------
+       One file per POST, because the server validates and stores one at a time, and because a
+       hundred-megabyte multi-file drop then never becomes one enormous request. */
+    get photoAccept() { return (this.limits.image_types || []).join(','); },
+    get photoTypes() {
+      return (this.limits.image_types || []).map(type => type.split('/')[1].toUpperCase()).join(', ');
+    },
+    get photoSizeMb() {
+      return Math.max(1, Math.round((this.limits.max_image_bytes || 0) / 100000) / 10);
+    },
+    get photoRoom() { return this.shots.length < (this.limits.max_images || 10); },
+    shotUrl(id) {
+      return `/api/draw/${encodeURIComponent(this.token)}/images/${encodeURIComponent(id)}`;
+    },
+    pickPhotos() {
+      const box = document.getElementById('photo-input');
+      if (box) box.click();
+    },
+    async onPhotosPicked(event) {
+      const files = Array.from(event.target.files || []);
+      // Cleared first: picking the same file again after removing it has to stay a change.
+      event.target.value = '';
+      if (!files.length) return;
+      const room = (this.limits.max_images || 10) - this.shots.length;
+      if (room <= 0) { this.toast(this.t('p.photoFull', { max: this.limits.max_images }), 'warn'); return; }
+      if (files.length > room) this.photoErrors = [this.t('p.photoTooMany', { n: room })];
+      for (const file of files.slice(0, room)) await this.uploadPhoto(file);
+    },
+
+    async uploadPhoto(file) {
+      this.photoErrors = [];
+      /* Read once, use twice: the same base64 string answers "how big is this" in the browser and is
+         the body of the upload. A `blob:` object URL would be cheaper to decode, and the page's CSP
+         does not allow blob: images — on purpose, because every image this page shows either comes from
+         its own server or is being previewed from a file in the relative's hand, which is `data:`. */
+      const payload = await this.readAsDataUrl(file);
+      const problem = await this.rejectReason(file, payload);
+      if (problem) { this.photoErrors = [problem]; this.toast(problem, 'error'); return; }
+      this.uploading += 1;
+      const response = await this.api(`/api/draw/${encodeURIComponent(this.token)}/images`,
+        { method: 'POST', body: JSON.stringify({ image: payload }) });
+      this.uploading -= 1;
+      if (!response.ok) {
+        const reason = this.errorText(response, 'p.photoFailed');
+        this.photoErrors = [reason];
+        this.toast(reason, 'error');
+        return;
+      }
+      // Repainted from the server's answer rather than from the local guess: the server is the one
+      // that decided what the set of photos is, and a poll may have brought someone else's change in.
+      this.shots = response.body.images || [];
+      this.toast(this.t('p.photoAdded', { name: file.name }));
+    },
+    /* Refused in the browser what the server would refuse anyway. This is courtesy — a relative gets
+       the reason about the file in their hand before it travels — and never the check: the server
+       re-decides every one of these from the bytes. */
+    async rejectReason(file, payload) {
+      if (!(this.limits.image_types || []).includes(file.type)) return this.t('p.photoType');
+      if (file.size > (this.limits.max_image_bytes || 0)) return this.t('p.photoSize', { size: this.photoSizeMb });
+      const size = await this.readImageSize(payload);
+      if (!size) return this.t('p.photoType');
+      if (size.width * size.height > (this.limits.max_pixels || 40000000)
+          || size.width > (this.limits.max_side || 30000) || size.height > (this.limits.max_side || 30000)) {
+        return this.t('p.photoPixels');
+      }
+      return null;
+    },
+
+    async removeShot(shot) {
+      this.photoErrors = [];
+      const response = await this.api(this.shotUrl(shot.id), { method: 'DELETE' });
+      if (!response.ok) {
+        const reason = this.errorText(response, 'p.photoGone');
+        this.toast(reason, 'error');
+        return;
+      }
+      // The server's list, not the local one: it is the answer to "what photos does this wishlist
+      // have now", and it also proves the row really went away.
+      this.shots = response.body.images || [];
+      if (this.viewer && this.viewer.id === shot.id) this.viewer = null;
+      this.toast(this.t('p.photoRemoved'), 'warn');
+    },
+
+    openShot(shot, name) {
+      this.viewer = { id: shot.id, name: name || this.t('p.photoMine') };
+    },
+    closeShot() { this.viewer = null; },
+
+    readAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('unreadable'));
+        reader.readAsDataURL(file);
+      });
+    },
+    readImageSize(source) {
+      // The browser's own decoder answers the dimension question, which is the honest mirror of what
+      // an <img> would cost to paint. A file that does not decode gets null, and null is refused.
+      return new Promise(resolve => {
+        const image = new Image();
+        image.onload = () => {
+          const size = { width: image.naturalWidth, height: image.naturalHeight };
+          resolve(size.width && size.height ? size : null);
+        };
+        image.onerror = () => resolve(null);
+        image.src = source;
+      });
     },
 
     /* ---------- ambience ---------- */

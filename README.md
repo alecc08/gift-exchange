@@ -85,6 +85,14 @@ docker compose start
     <td width="50%"><img src="docs/screenshots/21-email-preview.jpg" alt="Household email preview with one button per person"><br><b>Household email</b> — one email per mailbox with labelled links for each person at that address.</td>
     <td width="50%"><img src="docs/screenshots/24-co-giver-notes.jpg" alt="Anonymous co-giver notes on a shared recipient card"><br><b>Co-giver notes</b> — anonymous coordination notes when multiple givers draw the same person.</td>
   </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/27-giver-photos.jpg" alt="Recipient card with bullet points, clickable links and photo thumbnails"><br><b>Wishlists, as written</b> — line breaks and bullets kept, links clickable, and the photos they attached.</td>
+    <td width="50%"><img src="docs/screenshots/28-upload-photos.jpg" alt="Wishlist editor with the click-to-upload photo widget and thumbnails"><br><b>Click to upload</b> — up to 10 photos per wishlist, each one removable, with a live preview of the text.</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/31-photos-full.jpg" alt="Photo widget at the ten photo limit with the add button disabled"><br><b>The limit, explained</b> — the tenth photo closes the button and says why, instead of failing on the eleventh.</td>
+    <td width="50%"><img src="docs/screenshots/35-photos-phone.jpg" alt="Phone screen showing the photo strip and the counter at nine of ten"><br><b>On a phone</b> — the strip wraps to three across at 390 px, counter and limits read from the server.</td>
+  </tr>
 </table>
 
 ---
@@ -96,7 +104,8 @@ docker compose start
 - **Safe live edits**: Once a draw is locked, quotas and group rules are frozen, while `event_title`, `budget_note`, `email_language`, and participant email addresses can still be updated. `POST /api/admin/reset` clears pairings if you need to re-draw.
 - **Participant experience**: Private `/?t=<uuid>` links, gift-box reveal animation (respects `prefers-reduced-motion`), autosaving wishlists, and anonymous co-giver notes when `co_givers > 1` (hidden from both the recipient and the admin).
 - **Email delivery (Resend)**: Optional. Bundles participants sharing an email address into one household message, supports empty-wishlist reminder emails, and previews templates before sending.
-- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**246 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
+- **Wishlists you can read**: 2 000 characters, line breaks and bullets kept, and any URL or e-mail address in them becomes a link (escaped first, `rel="nofollow noopener"`). Up to 10 photos per person — click to add, click to remove — stored on the server and opened only by the givers who drew that person.
+- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**272 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
 
 ---
 
@@ -123,6 +132,7 @@ See [`.env.example`](.env.example) for the full list of tuning variables.
 
 - Terminate TLS at a reverse proxy (Caddy/Traefik/nginx) with `TRUST_PROXY=1`; participant URLs contain bearer-equivalent UUIDv4 tokens.
 - No admin endpoint ever returns pairings or co-giver notes.
+- Wishlist photos are stored as blobs in `data/exchange.db` and served by `GET /api/draw/<token>/images/<id>`, which re-checkes the pairing on every request; the organizer's console sees a count and has no route to the bytes. Format is decided by magic bytes (PNG/JPEG/GIF/WebP), the answer carries `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, and pixel ceilings reject decompression bombs.
 - API logs redact UUID tokens (`<token>`) and omit page routes; `/docs`, `/redoc`, and `/openapi.json` are disabled.
 - Rate limits live in process memory and reset on restart; data at rest in `data/exchange.db` is unencrypted.
 
@@ -134,8 +144,15 @@ Full threat model and specification: [`PLAN.md`](PLAN.md).
 
 ```bash
 bash run_tests.sh                                      # full pytest suite
+GE_SHOTS=1 bash run_tests.sh -q tests/test_screenshots.py  # browser checks + new README stills
 ADMIN_PASSWORD=<pw> python3 tools/verify_acceptance.py # end-to-end check against a live instance
 ```
+
+`tests/test_screenshots.py` starts its own server on a spare port with a throwaway database and drives
+Chromium at it — the only way to check that a photo arrives as a picture and that a wishlist written with
+`<script>` in it stays text. It skips when Playwright or its Chromium is not installed, so the suite the
+CI runs (`fastapi`, `uvicorn`, `httpx`, `pytest`) is unaffected. `GE_SHOTS=1` writes the raw PNG captures
+that `tools/build_docs_media.py` shrinks into the JPEGs above.
 
 ```
 gift-exchange/

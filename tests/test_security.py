@@ -168,13 +168,21 @@ def test_field_length_caps(client):
                              "family_group": "g" * 80}).status_code == 422
     assert client.post("/api/admin/participants", headers=ADMIN,
                        json={"name": "Ok", "role": "ADULT", "family_group": "Martin",
-                             "wishlist": "w" * 1200}).status_code == 422
+                             "wishlist": "w" * (main.MAX_WISHLIST + 1)}).status_code == 422
     assert client.put("/api/admin/config", headers=ADMIN,
                       json={"event_title": "t" * 200}).status_code == 422
     assert client.put("/api/admin/config", headers=ADMIN,
                       json={"budget_note": "b" * 600}).status_code == 422
     token = add(client, "Ok", "ADULT", "Martin")["token"]
-    assert client.put(f"/api/draw/{token}/wishlist", json={"wishlist": "w" * 1200}).status_code == 422
+    assert client.put(f"/api/draw/{token}/wishlist",
+                      json={"wishlist": "w" * (main.MAX_WISHLIST + 1)}).status_code == 422
+    # The roomier wishlist is the point of the change, so the new ceiling is pinned at both doors:
+    # 2 000 characters of a real list (lines, bullets, a link per idea) has to fit.
+    long_list = "w" * main.MAX_WISHLIST
+    assert client.put(f"/api/draw/{token}/wishlist", json={"wishlist": long_list}).status_code == 200
+    assert client.post("/api/admin/participants", headers=ADMIN,
+                       json={"name": "Long", "role": "ADULT", "family_group": "Martin",
+                             "wishlist": long_list}).status_code == 201
 
 
 def test_security_headers_present(client):
