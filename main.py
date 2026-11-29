@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -69,10 +69,16 @@ MAX_DRAW_QUOTA = 10
 MAX_NAME = 80
 MAX_FAMILY_GROUP = 60
 MAX_GROUP_KEY = 60
-MAX_WISHLIST = 1000
+# 1000 was too small in practice: relatives write real lists — several lines, bullets, a link per
+# idea — and the box silently stopped them mid-sentence.
+MAX_WISHLIST = 2000
 # A coordination note between gift givers ("je prends le jeu de société"), not an essay: the shorter
 # the cap, the more likely a relative actually reads all of them.
 MAX_NOTE = 300
+# Photos attached to a wishlist: what the person actually means by "un pull bleu". Ten is the product
+# limit (a gift giver scrolls, they do not browse an album). The byte and pixel ceilings live with the
+# other request limits further down, next to MAX_BODY_BYTES, because they are read with env_int().
+MAX_IMAGES = 10
 MAX_EVENT_TITLE = 120
 MAX_BUDGET_NOTE = 500
 MAX_EMAIL = 320
@@ -102,6 +108,16 @@ DRAW_NONE = "There is no draw yet"
 NOTE_TOO_EARLY = "Notes open once the draw has been run"
 NOTE_NOT_A_PICK = "That note handle is not one of your picks"
 TOO_LARGE = "Request body too large"
+# Wishlist photos. Each one names the ceiling that was hit, because the fix is different for each:
+# a phone set to huge photos needs a smaller export, an album needs fewer pictures, and a file that
+# is not a picture at all is not a size problem.
+IMAGE_TOO_LARGE = "That image is too large"
+IMAGE_TOO_LARGE_PIXELS = "That image has too many pixels"
+IMAGE_TOO_MANY = "There are too many images for this wishlist"
+IMAGE_NOT_SUPPORTED = "That file is not a supported image (PNG, JPEG, GIF or WebP)"
+# Not "this image is not yours". One message for both answers is what stops the id space from being a
+# way to ask "does this photo exist, and who does it belong to".
+IMAGE_NOT_FOUND = "Image not found"
 EMAIL_NOT_CONFIGURED = "Email sending is not configured on this server"
 EMAIL_NO_ADDRESS = "This participant has no email address"
 # The reminder's own "nothing to do": EMAIL_NO_ADDRESS would send the organizer off looking for a
@@ -157,6 +173,22 @@ LOGIN_LOCKOUT_SECONDS = env_int("LOGIN_LOCKOUT_SECONDS", 300)
 DRAW_LIMIT = env_int("DRAW_RATE_LIMIT", 120)         # participant lookups / minute / client
 API_LIMIT = env_int("API_RATE_LIMIT", 300)           # everything else / minute / client
 MAX_BODY_BYTES = env_int("MAX_BODY_BYTES", 16_384)
+# A wishlist photo is the one body this server accepts at megabyte scale, so it gets its own ceiling
+# rather than a raised MAX_BODY_BYTES: every other endpoint stays exactly as tight as it was, and a
+# POST to /api/draw/<token>/images is checked twice — by the middleware on Content-Length, and by the
+# handler on the bytes it actually received. Base64 costs 4 characters per 3 bytes, so the wire
+# budget is the decoded budget inflated, plus room for the JSON and the data-URL prefix.
+# The decoded size of one accepted photo. 8 MB is above anything a family would actually upload — a
+# 12 MP phone photo is ~1 MB as WebP and ~4 MB as JPEG — so this is a wall for an attacker rather than
+# a size a relative runs into, which is what "not too restrictive" has to mean next to "safe".
+MAX_IMAGE_BYTES = env_int("MAX_IMAGE_BYTES", 8_000_000)
+MAX_IMAGE_BODY_BYTES = env_int("MAX_IMAGE_BODY_BYTES", 12_000_000)
+# Decompression-bomb guard. An <img> costs width × height × 4 bytes in the *reader's* browser, and a
+# 1 MiB file can declare 40 000 × 40 000 pixels. These two ceilings sit far above any camera in a
+# family today (a 108 MP phone is ~14 700 px on a side), so a real photo never reaches them, while a
+# hostile file cannot make a relative's phone tab exhaust its memory.
+MAX_IMAGE_PIXELS = env_int("MAX_IMAGE_PIXELS", 40_000_000)
+MAX_IMAGE_SIDE = env_int("MAX_IMAGE_SIDE", 30_000)
 SESSION_TTL_SECONDS = env_int("SESSION_TTL_SECONDS", 12 * 3600)
 
 # --------------------------------------------------------------------------- #
@@ -353,6 +385,181 @@ def _sendable_email(value: str) -> bool:
     """Does this look like it can carry mail? Checked only at send time — see _clean_email_value."""
     return bool(EMAIL_RE.match(value or ""))
 
+
+# --------------------------------------------------------------------------- #
+# Wishlist photos: what may be stored, and how it is recognised
+# --------------------------------------------------------------------------- #
+#
+# The format is decided by the bytes themselves — never by the uploaded filename and never by the
+# Content-Type the client declared. Those two belong to whoever is uploading; this one has to belong
+# to us. The consequence that matters: SVG and HTML are unreachable, because they are not on the
+# accept list at all, and an SVG's `<script>` only runs when bytes are *parsed as a document*, which
+# the content type served back (one of these four, picked by this same sniff) prevents.
+#
+# The byte ceiling and the pixel ceiling are two separate checks because they protect two different
+# things: the organizer's disk, and the memory of a relative's phone — see MAX_IMAGE_PIXELS.
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+GIF_MAGICS = (b"GIF87a", b"GIF89a")
+WEBP_MAGICS = (b"VP8 ", b"VP8L", b"VP8X")      # lossy, lossless, extended (animated included)
+JPEG_APP_MAGICS = (b"\xff\xe0", b"\xff\xe1")   # JFIF / EXIF: what cameras and phones actually write
+# Start-Of-Frame markers that carry a frame size: SOF0-3 are baseline/extended/differential/
+# progressive, SOF5-7 and SOF9-11 their arithmetic-coded twins. SOF4 (DHT) and SOF8 (JPG) are not
+# frames and carry no size, so skipping them is what stops a hostile marker sequence reporting the
+# dimensions of something that is not the picture.
+SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                         0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _sniff_image(data: bytes) -> str | None:
+    """The one content type these bytes may be stored and served as, or None for anything else."""
+    if data.startswith(PNG_MAGIC):
+        return "image/png"
+    if data.startswith(GIF_MAGICS):
+        return "image/gif"
+    if len(data) >= 16 and data[:4] == b"RIFF" and data[8:12] == b"WEBP" and data[12:16] in WEBP_MAGICS:
+        return "image/webp"
+    # Testing the second marker and not just \xFF\xD8 is what stops a JPEG *stream* carved out of the
+    # middle of another file from passing as a JPEG.
+    if data[:2] == b"\xff\xd8" and data[2:4] in JPEG_APP_MAGICS:
+        return "image/jpeg"
+    return None
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    """The frame size, read out of the JPEG markers without decoding a single pixel.
+
+    The walk is bounded by the segment lengths the file itself declares: a malformed or hostile file
+    ends the scan with None (which is refused) instead of reading past the buffer or spending a minute
+    on one upload. That is the whole reason this exists rather than a permissive scan.
+    """
+    position, end = 2, len(data)
+    while position + 1 < end:
+        if data[position] != 0xFF:                  # stray byte: desynchronised, stop
+            return None
+        while position < end and data[position] == 0xFF:
+            position += 1
+        marker = data[position]
+        position += 1
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7 or marker in (0x01, 0x02):
+            continue                                # markers with no length field
+        if marker == 0xDA:
+            return None                             # start of scan reached without a frame
+        if position + 1 >= end:
+            return None
+        length = int.from_bytes(data[position:position + 2], "big")
+        # `length` counts its own two bytes, so the segment ends at position + length.
+        if length < 2 or position + length > end:
+            return None                             # declared length outside the file
+        if marker in SOF_MARKERS:
+            if length < 9:
+                return None                         # a frame header shorter than a frame header
+            height = int.from_bytes(data[position + 3:position + 5], "big")
+            width = int.from_bytes(data[position + 5:position + 7], "big")
+            return (width, height) if width and height else None
+        position += length
+    return None
+
+def _gif_dimensions(data: bytes) -> tuple[int, int] | None:
+    """The logical screen size, from the six bytes that follow the GIF header."""
+    if len(data) < 13:
+        return None
+    width = int.from_bytes(data[6:8], "little")
+    height = int.from_bytes(data[8:10], "little")
+    return (width, height) if width and height else None
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int] | None:
+    """IHDR width and height. The chunk layout is fixed in the format, so it is read literally."""
+    if len(data) < 24 or data[12:16] != b"IHDR":
+        return None
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    return (width, height) if width and height else None
+
+
+def _webp_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Canvas size from the first VP8/VP8L/VP8X chunk of a RIFF container.
+
+    The chunk's own length field is honoured (the payload starts at offset 20, after the 4-byte tag and
+    the 4-byte size) because the offsets differ per variant and a file whose declared length runs past
+    its end is refused instead of read beyond the buffer. VP8X — the extended container, which is what
+    animated and alpha WebP use — stores the canvas one less than its real size in 24-bit fields, so a
+    hostile file can name 16 777 215 per side. That number is exactly why the ceilings exist.
+    """
+    if len(data) < 20:
+        return None
+    tag = data[12:16]
+    declared = int.from_bytes(data[16:20], "little")
+    body = data[20:20 + declared]
+    if tag == b"VP8 " and len(body) >= 10:
+        # The VP8 bitstream's fixed-frame header: 3 flag bytes, a 3-byte sync code, then 14-bit
+        # width and height. Checking the sync code is what makes this a frame header and not noise.
+        if body[3:6] != b"\x9d\x01\x2a":
+            return None
+        width = int.from_bytes(body[6:8], "little") & 0x3FFF
+        height = int.from_bytes(body[8:10], "little") & 0x3FFF
+        return (width, height) if width and height else None
+    if tag == b"VP8L" and len(body) >= 5:
+        if body[:1] != b"\x2f":
+            return None
+        bits = int.from_bytes(body[1:5], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if tag == b"VP8X" and len(body) >= 10:
+        width = int.from_bytes(body[4:7], "little") + 1
+        height = int.from_bytes(body[7:10], "little") + 1
+        return (width, height)
+    return None
+
+
+DIMENSION_READERS = {
+    "image/png": _png_dimensions,
+    "image/jpeg": _jpeg_dimensions,
+    "image/gif": _gif_dimensions,
+    "image/webp": _webp_dimensions,
+}
+
+
+def _image_bytes_or_422(encoded: str) -> tuple[bytes, str]:
+    """Decode one uploaded image and return it with the content type it may be stored as.
+
+    The order of the four checks is the order of what each one protects, cheapest first:
+
+    1. the encoded length, before any decoding — otherwise a 500 MB base64 string is decoded into a
+       375 MB bytes object before anything decides it is too big;
+    2. the sniff, which is what refuses SVG, HTML, executables and renamed anything;
+    3. the decoded size;
+    4. the declared pixel count, read out of the headers without decoding.
+
+    Anything the sniff rejects gets the same message whatever it was: the caller does not need to
+    learn which of a hundred forbidden formats it almost matched, and neither does anybody reading a
+    log. Base64 is validated strictly (`validate=True`), so URL-safe alphabets, whitespace and junk
+    after the padding all fail here rather than reaching the database as corrupt bytes.
+    """
+    payload = encoded.strip()
+    if payload.startswith("data:") and "," in payload[:128]:
+        # A data: URL is what `FileReader.readAsDataURL` produces, so accepting one is convenience;
+        # what it declares is ignored, because the sniff below re-decides the type from the bytes.
+        payload = payload.split(",", 1)[1]
+    if len(payload) > (MAX_IMAGE_BYTES + 2) // 3 * 4 + 64:
+        raise HTTPException(status_code=413, detail=IMAGE_TOO_LARGE)
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except Exception:
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    content_type = _sniff_image(data)
+    if content_type is None:
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail=IMAGE_TOO_LARGE)
+    dimensions = DIMENSION_READERS[content_type](data)
+    if dimensions is None:
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    width, height = dimensions
+    if width > MAX_IMAGE_SIDE or height > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(status_code=413, detail=IMAGE_TOO_LARGE_PIXELS)
+    return data, content_type
+
 # The origin this deployment is known by, for the two places a *request* cannot supply one: the
 # CSP's img-src (the console's mail preview loads the art by absolute URL from a srcdoc iframe,
 # which is a different origin as far as CSP is concerned) and the sample links in a preview.
@@ -462,6 +669,26 @@ CREATE TABLE IF NOT EXISTS notes (
     text TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT '',
     UNIQUE(author_id, receiver_id)
+);
+
+-- Photos attached to one person's wishlist, so "the blue one" can be shown instead of described.
+--
+-- One row per image, not a JSON column on `participants`, for the reason that decides everything else
+-- about this table: an image is only ever read on its own (an <img> tag per picture), so storing it
+-- next to the text would make every roster read drag megabytes along. `data` is raw bytes, not base64:
+-- base64 is the *wire* format the browser uploads in and the format the <img> src is built in, but on
+-- disk it costs a third more, and an SQLite page full of padding is a slower database for the 99% of
+-- rows that are not images.
+--
+-- `participant_id` is the only access control this row has, and the only reason it is needed: an image
+-- is readable through the token routes, which never carry a participant id. The FK is written on the
+-- child so the cascade fires on a database that predates `participants.draw_id` (see delete_draw).
+CREATE TABLE IF NOT EXISTS wishlist_images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    content_type TEXT NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -579,6 +806,11 @@ def _ensure_default_draw(conn: sqlite3.Connection) -> None:
 def _ensure_indexes(conn: sqlite3.Connection) -> None:
     """Indexes that depend on migrated columns have to be created after the migrations."""
     conn.execute("CREATE INDEX IF NOT EXISTS participants_draw_id ON participants(draw_id)")
+    # Photos are read per person (the participant payload) and per photo (the bytes route). The primary
+    # key covers the second; this covers the first, and it is an index rather than a constraint because
+    # the same rule about ALTER applies to every table this database may already have.
+    conn.execute("CREATE INDEX IF NOT EXISTS wishlist_images_participant "
+                 "ON wishlist_images(participant_id)")
     # The note handle is a lookup key on a write path, so it has to be unique: two picks answering the
     # same handle would make "which pick did this cousin mean" a coin flip. Has to be an index rather
     # than a column constraint, because SQLite will not add a UNIQUE column by ALTER.
@@ -611,7 +843,14 @@ def connect() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     # isolation_level=None -> autocommit; multi-statement writes use explicit BEGIN.
-    conn = sqlite3.connect(path, isolation_level=None)
+    #
+    # `check_same_thread=False` is not a licence to share a connection: this app's only rule is that a
+    # connection belongs to one request (`get_db` opens it, closes it in the same dependency) and to the
+    # startup thread (`init_db`). It is needed because FastAPI solves a synchronous dependency on one
+    # worker thread and then runs the endpoint on another, so the object that opened the database is not
+    # the one reading it. Consecutive single requests hid that; a page that asks for six wishlist photos
+    # at once does not, and the answer was a 500 on the thumbnails.
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -1864,14 +2103,23 @@ async def security_middleware(request: Request, call_next):
     return response
 
 
+# The one route whose body is a photo rather than a form field. It is skipped here, not raised out of
+# MAX_BODY_BYTES: every other endpoint keeps its 16 kB ceiling, and this one gets its own, checked in
+# the handler on the bytes that arrived (see _image_bytes_or_422 and MAX_IMAGE_BODY_BYTES).
+WISHLIST_IMAGE_ROUTE_RE = re.compile(r"^/api/draw/[^/]+/images$")
+
+
 @app.middleware("http")
 async def size_middleware(request: Request, call_next):
+    uploads_image = (request.method == "POST"
+                     and WISHLIST_IMAGE_ROUTE_RE.match(request.url.path) is not None)
+    ceiling = MAX_IMAGE_BODY_BYTES if uploads_image else MAX_BODY_BYTES
     length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+    if length and length.isdigit() and int(length) > ceiling:
         return json_error({"detail": TOO_LARGE}, 413)
     if request.method in {"POST", "PUT", "PATCH"}:
         body = await request.body()
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) > ceiling:
             return json_error({"detail": TOO_LARGE}, 413)
     return await call_next(request)
 
@@ -1921,8 +2169,14 @@ def _config_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 # One projection for every admin-facing participant read (state, create, update). Three copies of
 # the column list is how group_key nearly drifted when it was added.
+#
+# `image_count` is a scalar subquery rather than a second round trip: the console shows it as a chip,
+# and the roster is read on every poll of the console screen. It counts, and never names or serves, a
+# photo — that stays on the token routes, so the organizer's blindness about pairings is untouched.
 PARTICIPANT_COLUMNS = ("id, name, role, family_group, group_key, wishlist, email, token, "
-                       "viewed_at, email_sent_at")
+                       "viewed_at, email_sent_at, "
+                       "(SELECT COUNT(*) FROM wishlist_images wi WHERE wi.participant_id = "
+                       "participants.id) AS image_count")
 
 
 def _participant_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -1937,6 +2191,7 @@ def _participant_dict(row: sqlite3.Row) -> dict[str, Any]:
         "token": row["token"],
         "viewed_at": row["viewed_at"],
         "email_sent_at": row["email_sent_at"],
+        "image_count": row["image_count"],
     }
 
 
@@ -2075,6 +2330,14 @@ def limits() -> dict[str, Any]:
         "group_key": MAX_GROUP_KEY,
         "wishlist": MAX_WISHLIST,
         "note": MAX_NOTE,
+        # The photo limits the upload widget needs: how many, how big, and which formats. The pixel
+        # ceilings are deliberately not here — they are a wall for hostile files, not a number a
+        # relative can meaningfully act on, and the upload's own error message names it when hit.
+        "max_images": MAX_IMAGES,
+        "max_image_bytes": MAX_IMAGE_BYTES,
+        "max_pixels": MAX_IMAGE_PIXELS,
+        "max_side": MAX_IMAGE_SIDE,
+        "image_types": sorted(DIMENSION_READERS),
         "email": MAX_EMAIL,
         "event_title": MAX_EVENT_TITLE,
         "budget_note": MAX_BUDGET_NOTE,
@@ -2220,6 +2483,10 @@ def create_draw(
     copied = 0
     if payload.copy_participants_from is not None:
         source = _draw_row(conn, payload.copy_participants_from)
+        # The person comes along; their photos deliberately do not. A wishlist of text is a list that
+        # is still true next December, while a photo is of a specific thing in a specific year, and
+        # copying megabytes per event would double the database every time the organizer presses the
+        # button. The text they re-use is here; the pictures are re-added by whoever still wants them.
         people = conn.execute(
             "SELECT name, role, family_group, group_key, wishlist, email FROM participants "
             "WHERE draw_id = ? ORDER BY id",
@@ -2256,6 +2523,11 @@ def delete_draw(
     _reject_if_locked(row)
     with draw_transaction(conn):
         _clear_draw_results(conn, draw_id)
+        # The photos go with the people. Like the pairings and the notes, they were written for this
+        # event and nobody else can read them; unlike those two, they are also the bulk of what this
+        # database stores, so leaving them behind would be a slow leak of bytes with no rows to find.
+        conn.execute("DELETE FROM wishlist_images WHERE participant_id IN "
+                     "(SELECT id FROM participants WHERE draw_id = ?)", (draw_id,))
         gone = conn.execute("DELETE FROM participants WHERE draw_id = ?", (draw_id,)).rowcount
         conn.execute("DELETE FROM draws WHERE id = ?", (draw_id,))
     audit("draw_deleted", ip=client_ip(request), draw_id=draw_id, participants_removed=gone)
@@ -2359,6 +2631,10 @@ def delete_participant(
     target = select_draw_id(conn, draw_id)
     _reject_if_locked(_load_config(conn, target))
     _participant_row(conn, participant_id, target)
+    # Written out rather than left to the FK, for the same reason delete_draw writes its cascade out:
+    # a photo is the heaviest thing that can hang off a person, and "the row is gone but the megabytes
+    # are not" is the one leak an admin delete must not have.
+    conn.execute("DELETE FROM wishlist_images WHERE participant_id = ?", (participant_id,))
     cursor = conn.execute("DELETE FROM participants WHERE id = ? AND draw_id = ?",
                           (participant_id, target))
     audit("participant_deleted", ip=client_ip(request), participant_id=participant_id,
@@ -2680,6 +2956,8 @@ def get_draw(
                 "name": participant["name"],
                 "role": participant["role"],
                 "wishlist": participant["wishlist"],
+                # Photos are the person's own here: before the draw there is nobody else's to show.
+                "images": _image_list(conn, participant["id"]),
             },
         }
 
@@ -2701,6 +2979,9 @@ def get_draw(
     notes = _notes_map(conn, receiver_ids, participant["id"])
     # Who else is giving to each of my picks — see _giver_counts for why that is a number.
     givers = _giver_counts(conn, receiver_ids)
+    # Each pick's photos, in the same one-query shape as the notes. Ids and content types only; the
+    # bytes come from the image route, which applies this same token to decide what may be read.
+    images = _images_map(conn, receiver_ids)
     return {
         "status": "READY",
         "event_title": config["event_title"],
@@ -2709,6 +2990,7 @@ def get_draw(
             "name": participant["name"],
             "role": participant["role"],
             "wishlist": participant["wishlist"],
+            "images": _image_list(conn, participant["id"]),
         },
         "assignments": [
             {
@@ -2720,6 +3002,7 @@ def get_draw(
                 "note_key": row["note_key"],
                 "co_givers": givers.get(row["receiver_id"], 1),
                 "notes": notes.get(row["receiver_id"], []),
+                "images": images.get(row["receiver_id"], []),
             }
             for row in rows
         ],
@@ -2794,6 +3077,154 @@ def update_wishlist(
     )
     return {"status": "OK", "wishlist": payload.wishlist}
 
+
+# --------------------------------------------------------------------------- #
+# Wishlist photos (public, token-scoped)
+# --------------------------------------------------------------------------- #
+#
+# Three routes, one rule: an image belongs to the person whose link uploaded it, and that is the only
+# key the reads and deletes are matched with. There is no admin route for the bytes on purpose — the
+# console's contract is that it reads the roster and never the pairings, and a gallery endpoint opened
+# by password is one credential away from a photo album of people who never agreed to show one.
+#
+# The bytes are served through their own URL instead of inlined as base64 in the participant payload,
+# because that payload is refetched every 25 s by the poll and a giver with two picks and twenty
+# photos would pay megabytes per poll. The URL carries the participant token, so it is exactly as
+# private as the page that draws it — and the same token decides which images that page may load.
+#
+# Photos are allowed while the draw is locked, like the wishlist text: the moment a photo is worth
+# having is exactly the moment somebody is shopping for the person who wrote it.
+
+
+class WishlistImageCreate(BaseModel):
+    """One photo, as base64 (bare, or a `data:` URL — the browser has both at hand).
+
+    One image per request, deliberately: eleven photos in one body would need an eleven-fold ceiling
+    on every POST to this server, and a set that fails halfway would be one anonymous error instead of
+    a message naming the one photo that was too big. One at a time keeps the ceiling at
+    MAX_IMAGE_BYTES and keeps the failure the size of the mistake.
+    """
+    image: str = Field(min_length=1)
+
+
+def _image_list(conn: sqlite3.Connection, participant_id: int) -> list[dict[str, Any]]:
+    """The photos of one person, as the page addresses them: id and type, never bytes."""
+    return [{"id": row["id"], "content_type": row["content_type"]}
+            for row in conn.execute(
+                "SELECT id, content_type FROM wishlist_images WHERE participant_id = ? ORDER BY id",
+                (participant_id,))]
+
+def _images_map(conn: sqlite3.Connection, participant_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    """Every photo of several people, in one query, keyed by who they belong to.
+
+    Same shape as `_notes_map`: the participant payload needs the photos of each of the reader's picks
+    and cannot afford one query per pick. Only ids and content types come out — the bytes are fetched
+    by the browser, per image, through the URL built from the id.
+    """
+    if not participant_ids:
+        return {}
+    marks = ", ".join("?" * len(participant_ids))
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for row in conn.execute(
+            f"SELECT id, participant_id, content_type FROM wishlist_images "
+            f"WHERE participant_id IN ({marks}) ORDER BY id", participant_ids):
+        grouped.setdefault(row["participant_id"], []).append(
+            {"id": row["id"], "content_type": row["content_type"]})
+    return grouped
+
+
+@app.post("/api/draw/{token}/images", status_code=201, dependencies=[Depends(enforce_draw_limit)])
+def add_wishlist_image(
+    token: str,
+    payload: WishlistImageCreate,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Attach one photo to this participant's own wishlist.
+
+    The validation lives in `_image_bytes_or_422` and is the whole security story of this feature;
+    what is left here is the two product limits: at most MAX_IMAGES per person, and the body ceiling
+    of this route checked on the bytes that actually arrived (the middleware only sees
+    Content-Length, which a chunked request does not send).
+    """
+    participant = _participant_by_token(conn, token)
+    data, content_type = _image_bytes_or_422(payload.image)
+
+    held = conn.execute("SELECT COUNT(*) FROM wishlist_images WHERE participant_id = ?",
+                        (participant["id"],)).fetchone()[0]
+    if held >= MAX_IMAGES:
+        raise HTTPException(status_code=409, detail=IMAGE_TOO_MANY)
+
+    inserted = conn.execute(
+        "INSERT INTO wishlist_images (participant_id, content_type, data, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (participant["id"], content_type, sqlite3.Binary(data), utc_now()),
+    )
+    # Size and type are worth a line; the bytes never are, and neither is a name: this is somebody's
+    # photo of a gift they want.
+    audit("wishlist_image_added", ip=client_ip(request), participant_id=participant["id"],
+          draw_id=participant["draw_id"], image_id=inserted.lastrowid,
+          content_type=content_type, bytes=len(data))
+    return {"status": "OK", "image": {"id": inserted.lastrowid, "content_type": content_type},
+            "images": _image_list(conn, participant["id"])}
+
+@app.get("/api/draw/{token}/images/{image_id}", dependencies=[Depends(enforce_draw_limit)])
+def get_wishlist_image(
+    token: str,
+    image_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    """One photo's bytes. Yours, or one of your picks' — nothing else, and always a 404 otherwise.
+
+    Two lookups rather than a join, because the second one is the access rule and it reads as one:
+    * your own photos, at any time — the page you uploaded them on has to show them back to you;
+    * the photos of a person you are buying for, which requires an assignment row for that pair, so
+      before the draw there are none to reach and after a re-draw the old ones are gone with the
+      pairings;
+    * nobody else's, ever: the id is an integer and it is deliberately not a capability, so guessing
+      one buys a 404 shaped exactly like a photo that does not exist. An id that is not an integer at
+      all is a 422 from the route's own typing.
+
+    `no-store` is a privacy call, not a performance one: the URL in the `src` is a family member's
+    secret link, and a photo of what someone wants for Christmas is not something to leave in a shared
+    browser's cache. Each image is a few hundred kilobytes on a home server; that is the cost, and it
+    is paid once per view.
+    """
+    participant = _participant_by_token(conn, token)
+    row = conn.execute("SELECT participant_id, content_type, data FROM wishlist_images WHERE id = ?",
+                       (image_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=IMAGE_NOT_FOUND)
+    if row["participant_id"] != participant["id"]:
+        allowed = conn.execute("SELECT 1 FROM assignments WHERE giver_id = ? AND receiver_id = ?",
+                               (participant["id"], row["participant_id"])).fetchone()
+        if allowed is None:
+            raise HTTPException(status_code=404, detail=IMAGE_NOT_FOUND)
+    return Response(content=bytes(row["data"]), media_type=row["content_type"],
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/draw/{token}/images/{image_id}", dependencies=[Depends(enforce_draw_limit)])
+def delete_wishlist_image(
+    token: str,
+    image_id: int,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Remove one of your own photos — changing your mind is the normal case, not an edge case.
+
+    Matched on `participant_id` as well as the id, so the row this link can remove is only ever its own
+    and a relative cannot delete a cousin's album by id. Same 404 as a missing id, for the same reason
+    as the read: no enumeration.
+    """
+    participant = _participant_by_token(conn, token)
+    deleted = conn.execute("DELETE FROM wishlist_images WHERE id = ? AND participant_id = ?",
+                           (image_id, participant["id"]))
+    if not deleted.rowcount:
+        raise HTTPException(status_code=404, detail=IMAGE_NOT_FOUND)
+    audit("wishlist_image_removed", ip=client_ip(request), participant_id=participant["id"],
+          draw_id=participant["draw_id"], image_id=image_id)
+    return {"status": "OK", "deleted": image_id, "images": _image_list(conn, participant["id"])}
 
 # --------------------------------------------------------------------------- #
 # Static frontend and the two page routes
