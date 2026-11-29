@@ -23,7 +23,13 @@ COMPONENT_METHODS = ("formatDate", "relative", "locale", "t", "toast", "drawsOf"
                      # that expensive once.
                      "mine", "planOpen", "startPlan", "closePlan", "savePlan",
                       # The reminder send and the wishlist counters behind it.
-                      "hasIdeas", "sendReminders")
+                      "hasIdeas", "sendReminders",
+                     # The wishlist renderer and the photo widget. Listed because the markup calls
+                     # them bare, and a typo inside the component is a silent ReferenceError.
+                     "wishlistHtml", "linkify", "escapeHtml", "anchor", "mailto", "safeHref",
+                     "linkLabel", "hostCandidate", "shotUrl", "pickPhotos", "onPhotosPicked",
+                     "uploadPhoto", "rejectReason", "readAsDataUrl", "readImageSize", "removeShot",
+                     "openShot", "closeShot")
 CALL_RE = re.compile(r"([\w$]*)\s*\(")
 API_CALL_RE = re.compile(r"this\.api\((`[^`]*`|'[^']*')")
 # Not draw-scoped by design: the list of draws, and the two calls that happen before a draw exists.
@@ -104,3 +110,72 @@ def test_a_refused_action_has_a_place_to_say_so():
     console_screen = markup.index('x-show="activeDraw !== null"')
     assert markup.count('x-show="adminError"') == 1, "the error strip exists twice"
     assert panel < list_screen < console_screen, "the error strip is trapped inside one screen"
+
+
+def test_x_html_is_only_ever_the_wishlist_renderer():
+    """`x-text` cannot run anything; `x-html` can. So `x-html` is allowed exactly twice here.
+
+    Both uses are the same function — `wishlistHtml`, which escapes the relative's writing before it
+    adds a line, a bullet or a link — and both render a value the server already capped. Anything else
+    reaching `x-html` is a stored-XSS door left open on the page every family member opens, and the
+    test that fails when someone opens it is cheaper than the incident.
+    """
+    markup = main.INDEX_HTML
+    uses = re.findall(r'x-html="([^"]*)"', markup)
+    assert uses, "the wishlist renderer vanished from the markup"
+    offenders = [expression for expression in uses
+                 if not re.fullmatch(r"wishlistHtml\((this\.)?(wishlistDraft|a\.wishlist)\)", expression)]
+    assert not offenders, f"x-html must be wishlistHtml(...): {offenders}"
+
+
+def test_the_wishlist_renderer_escapes_every_value_it_interpolates():
+    """The one function that may emit markup may only emit *escaped* writer text.
+
+    Checked literally: inside the renderer, every template interpolation has to go through
+    `escapeHtml`, with one exception — the variable `body`, which is what `linkify` returns, and whose
+    job is exactly to be escaped text plus the markup this file owns. A new interpolation that skips
+    the escape is how a relative's `<img onerror=…>` becomes a live element on a cousin's screen.
+    """
+    js, _ = app_script()
+    start = js.index("escapeHtml(value) {")
+    end = js.index("wishlistHtml(text) {") + js[js.index("wishlistHtml(text) {"):].index("\n    },")
+    renderer = js[start:end]
+    assert renderer.count("escapeHtml") >= 6, "the renderer lost its escaping"
+    unescaped = []
+    for expression in re.findall(r"\$\{([^}]*)\}", renderer):
+        stripped = expression.strip()
+        if stripped.startswith("this.escapeHtml(") or stripped == "${body}" or stripped == "body":
+            continue
+        unescaped.append(stripped)
+    assert not unescaped, f"interpolate through escapeHtml (or linkify's output): {unescaped}"
+    assert "innerHTML" not in js, "the page must let Alpine own x-html, not assign HTML by hand"
+
+
+def test_photo_urls_are_built_from_the_link_and_the_id_only():
+    """An image URL on this page is exactly two values, both encoded.
+
+    It is the page's only route to somebody else's bytes, so it must not be able to carry anything the
+    server has not already named: the participant's own token and the id the server handed back. A
+    `src` assembled from user text (a filename, a caption, a `data:` URL) would be a way to make the
+    page load something it was never given.
+    """
+    js, _ = app_script()
+    shot = re.search(r"shotUrl\(id\) \{(.*?)\n    \},", js, re.DOTALL)
+    assert shot, "shotUrl is gone — the thumbnails have no URL builder"
+    body = shot.group(1)
+    assert "encodeURIComponent(this.token)" in body and "encodeURIComponent(id)" in body
+    assert "file.name" not in body and "data:" not in body
+    bound = re.findall(r':src="([^"]*)"', main.INDEX_HTML)
+    assert bound and all("shotUrl(" in expression for expression in bound), \
+        f"every <img> src must come from shotUrl: {bound}"
+
+
+def test_the_limits_the_page_mirrors_are_the_servers():
+    """The upload widget quotes limits to the family; quoting a number the server does not enforce is
+    a promise the app cannot keep, and a missing one is a 413 with no explanation.
+    """
+    defaults = re.search(r"const DEFAULT_LIMITS = \{(.*)\};", main.INDEX_HTML).group(1)
+    mirrored = set(re.findall(r"(\w+):", defaults))
+    server = set(main.limits())
+    assert server <= mirrored, f"the page has no fallback for {sorted(server - mirrored)}"
+    assert {"max_images", "max_image_bytes", "max_pixels", "max_side", "image_types"} <= server
