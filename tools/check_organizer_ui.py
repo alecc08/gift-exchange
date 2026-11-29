@@ -15,7 +15,9 @@ throws renders an empty box), so this walks the exact paths:
   3. add a roster with two households, one of them two people deep, filter by group, and check the
      wishlist counters: the count of people who wrote their ideas, a marker on every row that did not,
      and the bulk "Relancer les N sans idées" button — present, counting, and refused on a server that
-     cannot send mail;
+     cannot send mail; then open the preview of each *automatic* mail (the co-giver note, the changed
+     list) and check the note one carries the word *Anonyme* and the list one keeps its own line
+     breaks, because the organizer should read those mails before a relative does;
   4. check the console *predicts* the crossing the arithmetic forces, that the draw button stays
      enabled (a relaxable rule must not block the draw), and that it then *reports* it;
   5. reset, add a person who makes a clean draw possible, and check the notice flips;
@@ -29,7 +31,9 @@ throws renders an empty box), so this walks the exact paths:
   10. re-shape that draw so two adults drew the same person, then walk the coordination notes from
      both ends in a browser: write one on a card, see it arrive on the co-giver's card labelled
      *Anonyme*, see nobody's name attached to it, keep it off the person it is about, and hold the
-     revealed card at 360, 390, 768, 1024 and 1440 px without anything hanging off the screen.
+     revealed card at 360, 390, 768, 1024 and 1440 px without anything hanging off the screen. The
+     same page also holds the household's two automatic-mail switches, so click one, reload, and
+     check the setting is still the one that was clicked.
 
 Exits non-zero on a failed assertion, a console error, or a page error. The Tailwind CDN warning is
 ignored: it is the documented cost of a no-build frontend.
@@ -236,6 +240,37 @@ def main() -> int:
         assert page.locator("text=L’envoi de courriels n’est pas configuré").count() >= 1, \
             "the email block does not say why it cannot send"
 
+        # The third mail in that panel is the automatic one, so its row carries no send button — only
+        # the rule and a preview. The organizer should be able to read what a co-giver receives before
+        # a relative receives it, and the preview is the only way to see that mail's own template.
+        note_row = page.get_by_role("button", name="Note entre familles")
+        assert note_row.count() == 1, "the console does not explain the automatic note mail"
+        note_row.click()
+        # The modal is filled by a fetch, so the frame's `srcdoc` is the thing to wait for — the
+        # element itself is in the DOM long before the template arrives.
+        page.wait_for_selector("#preview-frame[srcdoc*='je prends le livre de cuisine']",
+                               state="attached")
+        sample = page.evaluate("() => document.querySelector('#preview-frame').getAttribute('srcdoc')"
+                               " || ''")
+        assert "Anonyme" in sample and "00000000-0000-0000-0000-000000000000" in sample, \
+            "the note preview is not the sample mail a co-giver would read"
+        page.get_by_role("button", name="Fermer", exact=True).click()
+        page.wait_for_timeout(200)
+
+        # The fourth mail, same deal: no button, only the rule and a preview. Its sample has to show
+        # the list keeping its own lines, because that is the part that breaks quietly.
+        list_row = page.get_by_role("button", name="Liste modifiée")
+        assert list_row.count() == 1, "the console does not explain the automatic list mail"
+        list_row.click()
+        page.wait_for_selector("#preview-frame[srcdoc*='jeu de société']", state="attached")
+        sample = page.evaluate("() => document.querySelector('#preview-frame').getAttribute('srcdoc')"
+                               " || ''")
+        assert "jeu de société" in sample and "white-space:pre-wrap" in sample, \
+            "the list preview is not the mail a giver would read"
+        assert "/notifications/" in sample, "the sample mail offers no way to switch itself off"
+        page.get_by_role("button", name="Fermer", exact=True).click()
+        page.wait_for_timeout(200)
+
         page.locator("h2", has_text="Le tirage").scroll_into_view_if_needed()
         page.wait_for_selector("text=devra bien piger 1 fois")
         draw = page.get_by_role("button", name=re.compile("Lancer le tirage"))
@@ -355,6 +390,10 @@ def main() -> int:
         assert unlabelled == 0, "a card cell lost the column name it is labelled with"
         assert page.get_by_role("button", name=re.compile(r"^Relancer les \d+ sans idées$")).count() == 1, \
             "the reminder row falls off the console at phone width"
+        assert page.get_by_role("button", name="Note entre familles").count() == 1, \
+            "the automatic note-mail row falls off the console at phone width"
+        assert page.get_by_role("button", name="Liste modifiée").count() == 1, \
+            "the automatic list-mail row falls off the console at phone width"
         assert page.evaluate(
             "() => [...document.querySelectorAll('#roster-table tr.part')]"
             ".filter(tr => tr.innerText.includes('Aucune idée écrite')).length") >= 1, \
@@ -367,6 +406,10 @@ def main() -> int:
         page.wait_for_selector("text=Nobody drew inside their own group.")
         assert page.get_by_role("button", name=re.compile(r"^Remind the \d+ with no ideas$")).count() == 1, \
             "the reminder button has no English label"
+        assert page.get_by_role("button", name="Note between givers").count() == 1, \
+            "the automatic note-mail row has no English label"
+        assert page.get_by_role("button", name="Changed wishlist").count() == 1, \
+            "the automatic list-mail row has no English label"
         assert page.locator("text=Wishlists filled:").count() == 1, "the wishlist counter is not translated"
         assert not page.locator(r"text=/\b(landing|draw|roster|rules|note|warn|plan)\.[a-zA-Z0-9_.]+/").count(), \
             "a raw i18n key is visible on screen"
@@ -482,6 +525,30 @@ def main() -> int:
             fits(writer, width, 900)
             assert writer.locator("article", has_text=shared["person"]).locator(f"text={note}").count() == 1, \
                 f"{width}px: the note disappeared from the card"
+
+        # The two automatic mails, on the page of the person they could disturb. A relative silences a
+        # mail from the link at the bottom of it; this block is where they find out those mails exist
+        # and where they turn them back on — so it has to be readable on a phone, and it has to stick.
+        assert writer.locator("text=Courriels automatiques").count() == 1, \
+            "the participant page has no automatic-mail block"
+        note_switch = writer.get_by_role("checkbox", name=re.compile(r"^Me prévenir quand une autre famille"))
+        list_switch = writer.get_by_role("checkbox", name=re.compile(r"^Me prévenir quand la liste"))
+        assert note_switch.count() == 1 and list_switch.count() == 1, \
+            "an automatic-mail switch is missing or carries no label of its own"
+        assert note_switch.is_checked() and list_switch.is_checked(), \
+            "a family that never heard of these mails starts out silenced"
+        fits(writer, 390, 900)
+        note_switch.uncheck()
+        writer.wait_for_selector("text=Réglage des courriels enregistré")
+        # Back to the URL rather than a reload, and no reveal click: the page remembers that this tab
+        # already opened the box, which is what a returning relative does.
+        writer.goto(f"{BASE}/?t={author['token']}", wait_until="networkidle")
+        writer.wait_for_selector("text=Courriels automatiques")
+        assert not writer.get_by_role("checkbox",
+                                      name=re.compile(r"^Me prévenir quand une autre famille")).is_checked(), \
+            "the mail switch did not survive a visit back to the page"
+        writer.get_by_role("checkbox", name=re.compile(r"^Me prévenir quand une autre famille")).check()
+        writer.wait_for_timeout(400)
 
         # The other household, on a phone: it arrived, it is labelled anonymous, and nothing on the
         # screen says who wrote it.

@@ -38,7 +38,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal, Optional
 
@@ -252,6 +252,38 @@ def email_same_address_gap_s() -> int:
 def email_retry_after_s() -> int:
     """Sleep after a Resend 429, then retry once."""
     return env_int("EMAIL_RETRY_AFTER_S", 3)
+
+
+# The two waiting rules every automatic mail obeys, and they answer two different problems.
+#
+# The debounce is about the writer: a note box and a wishlist are both filled in sittings — somebody
+# types, goes to check a drawer, comes back and rewords — and both fields save themselves on every
+# pause. Three mails about one thought are worse than none, so the mail waits; a change inside the
+# window simply moves the pending mail's text, and the sentence that goes out is the one the relative
+# settled on.
+#
+# The cooldown is about the readers: once a change has been mailed, the same change cannot mail the
+# family again before this much time has passed, however often it is rewritten. A household that edits
+# "je prends le jeu" four times in an afternoon gets one mail; the floor also means the *last* version
+# is still eventually told rather than silently dropped.
+def mail_debounce_s() -> int:
+    """How long a change waits before its mail goes out (0 mails immediately)."""
+    return env_int("MAIL_DEBOUNCE_S", 20 * 60)
+
+
+def mail_cooldown_s() -> int:
+    """Minimum gap between two mails about the same change."""
+    return env_int("MAIL_COOLDOWN_S", 2 * 60 * 60)
+
+
+def mail_tick_s() -> int:
+    """How often the worker looks for due mails. This bounds the delivery lag, not the debounce."""
+    return env_int("MAIL_TICK_S", 45)
+
+
+# The two automatic mails. Everything about them is keyed by this string: the pending row, the
+# participant's switch, the unsubscribe token, and the two lines of the page that link opens.
+MAIL_KINDS = ("note", "wishlist")
 
 
 _email_gate = threading.Lock()          # one send at a time across the whole process
@@ -625,6 +657,7 @@ CREATE TABLE IF NOT EXISTS draws (
     email_language TEXT NOT NULL DEFAULT 'fr',
     auto_email_on_draw INTEGER NOT NULL DEFAULT 0,
     is_locked INTEGER NOT NULL DEFAULT 0,
+    mail_secret TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
     drawn_at TEXT DEFAULT NULL
 );
@@ -641,6 +674,13 @@ CREATE TABLE IF NOT EXISTS participants (
     group_key TEXT NOT NULL DEFAULT '',
     wishlist TEXT NOT NULL DEFAULT '',
     email TEXT NOT NULL DEFAULT '',
+    -- The two automatic mails, as inbox preferences of the person who receives them: 1 = the mail goes
+    -- out to this person, 0 = silence. They are per person and not per household because the switch is
+    -- reached through a person's own link, and a household is only mailed while at least one of its
+    -- people still wants the mail. Neither switch can hide anything a person is owed: a note is still
+    -- on the card, a list is still on the assignment.
+    note_mail INTEGER NOT NULL DEFAULT 1,
+    wishlist_mail INTEGER NOT NULL DEFAULT 1,
     token TEXT UNIQUE NOT NULL,
     viewed_at TEXT DEFAULT NULL,
     email_sent_at TEXT DEFAULT NULL
@@ -668,6 +708,8 @@ CREATE TABLE IF NOT EXISTS assignments (
 -- except through the draw. "Je prends le livre de cuisine" written once has to reach the other two.
 -- So the row is (author, receiver), and `author_id` is stored for exactly two jobs: the one-note
 -- uniqueness, and letting the author overwrite their own line. No read path names the author.
+--
+-- `mail_pending` holds this note's two clocks (see below): the mail is scheduled, not sent on save.
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     author_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
@@ -675,6 +717,26 @@ CREATE TABLE IF NOT EXISTS notes (
     text TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT '',
     UNIQUE(author_id, receiver_id)
+);
+
+-- The two clocks of every automatic mail, one row per (kind, author, subject) instead of a pair of
+-- columns per feature. An automatic mail is not sent when the change happens: it is held back
+-- (`notify_at`) so a relative who writes in three sittings produces one mail carrying the final
+-- sentence, and nothing about the same change is mailed twice inside the cooldown (`notified_at`).
+--
+-- One table rather than two columns on `notes` and two on `participants`, because the waiting rules are
+-- identical for every kind of update and both features would need them; and a row rather than a
+-- `threading.Timer`, because the container restarts. A pending mail that only lived in memory is a
+-- family that never learns what is taken.
+CREATE TABLE IF NOT EXISTS mail_pending (
+    kind TEXT NOT NULL CHECK (kind IN ('note', 'wishlist')),
+    author_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    -- The person the change is about: the receiver for a note, the author themselves for a wishlist,
+    -- so both kinds fit one primary key.
+    subject_id INTEGER NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+    notify_at TEXT NOT NULL DEFAULT '',
+    notified_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, author_id, subject_id)
 );
 
 -- Photos attached to one person's wishlist, so "the blue one" can be shown instead of described.
@@ -752,6 +814,17 @@ MIGRATIONS = (
     # new pairings mint uuid4s like every other token in the system.
     ("assignments", "note_key", "ALTER TABLE assignments ADD COLUMN note_key TEXT",
      "UPDATE assignments SET note_key = lower(hex(randomblob(16))) WHERE note_key IS NULL"),
+    # The two automatic mails a person can receive (a co-giver note, a wishlist update) are inbox
+    # preferences, and default to on: a family that never thinks about the feature still hears what is
+    # taken. Silence is something each relative chooses for themselves, through the link in the mail.
+    ("participants", "note_mail",
+     "ALTER TABLE participants ADD COLUMN note_mail INTEGER NOT NULL DEFAULT 1", None),
+    ("participants", "wishlist_mail",
+     "ALTER TABLE participants ADD COLUMN wishlist_mail INTEGER NOT NULL DEFAULT 1", None),
+    # Signing key for the unsubscribe links those mails carry. Empty means "not minted yet"; the first
+    # mail that needs one mints it (see `mail_secret`), because a value generated by a migration on a
+    # database nobody has mailed from yet is a secret nobody needed.
+    ("draws", "mail_secret", "ALTER TABLE draws ADD COLUMN mail_secret TEXT NOT NULL DEFAULT ''", None),
 )
 
 
@@ -821,6 +894,10 @@ def _ensure_indexes(conn: sqlite3.Connection) -> None:
     # same handle would make "which pick did this cousin mean" a coin flip. Has to be an index rather
     # than a column constraint, because SQLite will not add a UNIQUE column by ALTER.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS assignments_note_key ON assignments(note_key)")
+    # The worker asks "which automatic mails are due" every tick, on a table where almost every row is
+    # already done. An index on the one column that query filters is what keeps the tick cheap as the
+    # family's note and wishlist counts grow.
+    conn.execute("CREATE INDEX IF NOT EXISTS mail_pending_notify_at ON mail_pending(notify_at)")
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
@@ -1014,6 +1091,21 @@ class RateLimiter:
     def reset(self, scope: str, key: str) -> None:
         with self._lock:
             self._hits.pop((scope, key), None)
+
+    def reset_prefix(self, scope: str, prefix: str) -> int:
+        """Drop every bucket in `scope` whose key starts with `prefix`; returns how many went.
+
+        Sends are billed to identities this server invents (`note:<participant id>`), so a caller that
+        wants a clean slate for a family of them cannot name them one by one. The suite uses it for
+        exactly that reason: participant ids repeat from test to test, and a budget spent in one test
+        would otherwise make another test's send fail for the wrong reason.
+        """
+        with self._lock:
+            keys = [identity for identity in self._hits if identity[0] == scope
+                    and identity[1].startswith(prefix)]
+            for identity in keys:
+                del self._hits[identity]
+            return len(keys)
 
     def _prune_locked(self) -> None:
         """Drop windows that have expired and are not holding a lockout. Caller holds the lock."""
@@ -1633,6 +1725,63 @@ EMAIL_STRINGS = {
                                "d’idées. Ouvrez vos liens et ajoutez deux ou trois mots chacun : les "
                                "personnes qui vous gâtent seront bien contentes de les lire."),
         "subject_many_reminder": "{names} — vos listes d’idées · {event}",
+        # The note notification: the only mail the app sends by itself, to the other households that
+        # drew the same person. It carries the sentence itself, because the whole point is that they
+        # learn what is taken without opening the site at the magasinage. Nothing here may name who
+        # wrote it — the same anonymity the card keeps.
+        "subject_note": "{receiver} — une note vient d’être ajoutée · {event}",
+        "heading_note": "Une note pour {receiver}",
+        "body_note": ("Une autre personne gâte {receiver} elle aussi, et elle vient d’écrire ce "
+                      "qu’elle prend. Pas besoin d’ouvrir ton lien : la note est écrite juste en "
+                      "dessous."),
+        "body_note_many": ("Une autre personne gâte {receiver} elle aussi, et elle vient d’écrire "
+                           "ce qu’elle prend. Pas besoin d’ouvrir vos liens : la note est écrite "
+                           "juste en dessous."),
+        "note_by": "Anonyme",
+        # The plain-text part has to carry the same "anonymous" label the HTML block shows, with the
+        # spacing French typography asks for — so the line is copy, not a concatenation.
+        "note_quote": "Anonyme : « {note} »",
+        "note_hint": ("Tu prends la même chose ? Écris ta note à ton tour : les autres familles la "
+                      "verront, sans jamais savoir qui l’a écrite."),
+        "note_hint_many": ("Vous êtes plusieurs ici à gâter cette personne : si l’un de vous prend "
+                           "la même chose, qu’il écrive sa note à son tour. Les autres familles la "
+                           "verront, sans jamais savoir qui l’a écrite."),
+        "privacy_note": ("Les notes s’adressent aux familles qui gâtent la même personne. Elles "
+                         "restent anonymes, et la personne concernée ne les voit jamais."),
+        # The wishlist-update notification, the second mail the app sends by itself. It goes to the
+        # households that drew this person — the only people for whom a changed list is news, and the
+        # only ones already allowed to read it. The list is quoted here because a giver standing in a
+        # store is not going to reload a page, and its links stay dead text for the same reason the
+        # note's do: the list is somebody else's words, and a typed URL becoming a clickable link in a
+        # relative's inbox is a promise nobody made.
+        "subject_wishlist": "{receiver} — sa liste d’idées vient de changer · {event}",
+        # The name leads, like the note mail's subject: "La liste de Prénom" would have to elide
+        # before a vowel (la liste d’Élina) and the template cannot know whether to.
+        "heading_wishlist": "{receiver} vient de changer sa liste",
+        "body_wishlist": ("{receiver} vient de modifier la liste de ce qu’il ou elle aimerait "
+                          "recevoir. Pas besoin d’ouvrir ton lien : la liste est écrite juste en "
+                          "dessous, telle qu’elle est maintenant."),
+        "body_wishlist_many": ("{receiver} vient de modifier la liste de ce qu’il ou elle aimerait "
+                               "recevoir. Pas besoin d’ouvrir vos liens : la liste est écrite juste "
+                               "en dessous, telle qu’elle est maintenant."),
+        "wishlist_by": "Sa liste d’idées",
+        "wishlist_quote": "Sa liste d’idées :",
+        "wishlist_hint": ("Tu gâtes {receiver} : garde cette liste sous les yeux au magasinage, et "
+                          "écris une note si vous êtes plusieurs à gâter cette personne."),
+        "wishlist_hint_many": ("Vous êtes plusieurs ici à gâter {receiver} : gardez cette liste sous "
+                               "les yeux au magasinage, et écrivez une note si l’un de vous prend la "
+                               "même chose que les autres."),
+        "privacy_wishlist": ("Cette liste ne part qu’aux familles qui gâtent cette personne, et les "
+                             "adresses qu’elle contient restent du texte ordinaire."),
+        # One line at the bottom of every automatic mail. The switch belongs to the household that
+        # receives it: nobody should have to hunt through a family app to stop a mail they never asked
+        # for, and a mail nobody can silence is a mail that gets marked as spam along with the rest.
+        "opt_out_note": ("Trop de notes dans votre boîte ? Un seul clic éteint ce courriel pour les "
+                         "gens de cette adresse :"),
+        "opt_out_wishlist": ("Trop de listes modifiées dans votre boîte ? Un seul clic éteint ce "
+                             "courriel pour les gens de cette adresse :"),
+        "opt_out_link_note": "Ne plus recevoir les notes",
+        "opt_out_link_wishlist": "Ne plus recevoir les listes modifiées",
         # The hero art is not decoration for a screen reader: it is the whole idea of the mail
         # (le résultat est dans la boîte, et toi seul peux l’ouvrir), so it gets described.
         "gift_alt": "Un cadeau bien fermé : le couvercle a sauté et quelqu’un à l’intérieur "
@@ -1682,6 +1831,49 @@ EMAIL_STRINGS = {
                                "wishlist yet. Open your links and add two or three words each — the "
                                "people shopping for you will be glad to read them."),
         "subject_many_reminder": "{names} — your wishlists · {event}",
+        # The note notification, in English: same shape, same anonymity, and the note itself in the
+        # mail so a co-giver learns what is taken from the notification alone.
+        "subject_note": "{receiver} — a note was just added · {event}",
+        "heading_note": "A note about {receiver}",
+        "body_note": ("Someone else is shopping for {receiver} too, and they just wrote down what "
+                      "they are getting. No need to open your link: the note is right below."),
+        "body_note_many": ("Someone else is shopping for {receiver} too, and they just wrote down "
+                           "what they are getting. No need to open your links: the note is right "
+                           "below."),
+        "note_by": "Anonymous",
+        "note_quote": "Anonymous: “{note}”",
+        "note_hint": ("Planning the same thing? Write your note too: the other households will see "
+                      "it without ever knowing who wrote it."),
+        "note_hint_many": ("Several people at this address are shopping for this person: if one of "
+                           "you is taking the same thing, write a note as well. The other households "
+                           "will see it without ever knowing who wrote it."),
+        "privacy_note": ("Notes go to the households shopping for the same person. They stay "
+                         "anonymous, and the person they are about never sees them."),
+        # The wishlist-update notification, mirrored in English: the list itself is in the mail,
+        # because the family reading it is standing in a store, and the addresses typed inside somebody
+        # else's list stay plain text rather than links to follow.
+        "subject_wishlist": "{receiver} — their gift list just changed · {event}",
+        "heading_wishlist": "{receiver} changed their list",
+        "body_wishlist": ("{receiver} just changed the list of what they would like to get. No need "
+                          "to open your link: the list is written below, exactly as it stands now."),
+        "body_wishlist_many": ("{receiver} just changed the list of what they would like to get. No "
+                               "need to open your links: the list is written below, exactly as it "
+                               "stands now."),
+        "wishlist_by": "Their list",
+        "wishlist_quote": "Their list:",
+        "wishlist_hint": ("You are shopping for {receiver}: keep this list in front of you at the "
+                          "store, and write a note if several households picked them."),
+        "wishlist_hint_many": ("Several of you at this address are shopping for {receiver}: keep this "
+                               "list in front of you at the store, and write a note if one of you is "
+                               "taking the same thing as the others."),
+        "privacy_wishlist": ("This list only goes to the households shopping for that person, and the "
+                             "addresses typed inside it stay plain text."),
+        "opt_out_note": ("Too many notes in your inbox? One click switches this mail off for everyone "
+                         "at this address:"),
+        "opt_out_wishlist": ("Too many changed lists in your inbox? One click switches this mail off "
+                             "for everyone at this address:"),
+        "opt_out_link_note": "Stop the note emails",
+        "opt_out_link_wishlist": "Stop the changed-list emails",
         "gift_alt": "A tightly closed gift: the lid has popped off and somebody inside is "
                     "pushing to get out.",
     },
@@ -1708,6 +1900,20 @@ EMAIL_KEYS = {
         "many_subject": "subject_many_reminder", "many_heading": "title_many_reminder",
         "many_body": "body_many_reminder",
     },
+    # The note mail is not a state of the draw — it is a different question ("another household just
+    # said what they are buying"), and it has no plural subject of its own: one note about one person
+    # reads the same whoever is holding the mailbox. Only its closing line changes with the number of
+    # readers at that address, and `build_note_email` picks between `note_hint` and `note_hint_many`.
+    "note": {
+        "subject": "subject_note", "heading": "heading_note", "body": "body_note",
+        "many_body": "body_note_many",
+    },
+    # Same shape as the note mail: not a draw state, and one subject per change, because a changed
+    # list reads the same whoever holds the mailbox.
+    "wishlist": {
+        "subject": "subject_wishlist", "heading": "heading_wishlist", "body": "body_wishlist",
+        "many_body": "body_wishlist_many",
+    },
 }
 
 # Site palette, repeated here because inline email styles cannot read the SPA's Tailwind config.
@@ -1716,6 +1922,15 @@ _PINE_DARK, _PINE, _PINE_SOFT, _GOLD, _GOLD_SOFT, _IVORY = (
 # Sample names for the preview: never a real participant, and enough of them to show the household
 # template with its links labelled.
 PREVIEW_NAMES = ("Aline", "Gabrielle", "Hugo")
+# Sample note for the note-notification preview, in the event's language when the event is French. It
+# is the sentence the interface already suggests in the note box, so the organizer sees the template
+# holding a plausible line rather than lorem ipsum.
+PREVIEW_NOTE = "je prends le livre de cuisine"
+PREVIEW_NOTE_EN = "I’m taking the cookbook"
+# Sample wishlist for the list-change preview: two lines and a bullet, because the template has to be
+# judged on whether it keeps a relative's own formatting — which is the part that breaks quietly.
+PREVIEW_WISHLIST = "- un jeu de société pour deux\n- des feutres, la boîte de 24\n- un livre de recettes"
+PREVIEW_WISHLIST_EN = ("- a board game for two\n- markers, the box of 24\n- a cookbook")
 
 _EMAIL_SANS = "Inter,'Segoe UI',Helvetica,Arial,sans-serif"
 _EMAIL_SERIF = "Fraunces,Georgia,'Times New Roman',serif"
@@ -1911,6 +2126,114 @@ def build_links_email(people: list[dict[str, str]], event_title: str, language: 
                         content_html=content, text_lines=text_lines)
 
 
+def build_update_mail(kind: str, receiver: str, text: str, people: list[dict[str, str]],
+                      event_title: str, language: str, assets_base: str = "",
+                      opt_out: str = "") -> dict[str, str]:
+    """One of the two automatic mails: a note about `receiver`, or `receiver`'s own list.
+
+    Both exist for the same reader — a giver standing in a store with two wishlists open on a phone and
+    no reason to reload a page — so both carry the content itself rather than a pointer to it, and the
+    template is shared. What differs is only the framing: a note is quoted and signed *Anonymous*, a
+    list is quoted under its owner's name, because a list is the one thing in this app its owner wrote
+    on purpose.
+
+    Two rules the template is never allowed to lose:
+
+    * nothing may identify who wrote a note — no name, no id, no timestamp. The timestamp in particular
+      would undo the card's anonymity: with two co-givers, arrival order *is* the pairing;
+    * the quoted text is escaped and never linkified. It is somebody else's words, and a typed URL
+      becoming a clickable link in a relative's inbox is a promise nobody made. The text keeps its own
+      line breaks, which is what `white-space:pre-wrap` is doing in the quote block.
+
+    `people` is the readers at one mailbox — never the author, who already sees their own note or list
+    on their own card — and never empty: an update with nobody left to tell is not mailed at all.
+    `opt_out` is the signed silence link for this mailbox; empty means the footer is left out entirely
+    rather than printed as a link that does not work.
+    """
+    copy = _email_copy(language)
+    keys = EMAIL_KEYS[kind]
+    title = event_title or copy["kicker"]
+    subject = copy[keys["subject"]].format(event=title, receiver=receiver)
+    heading = copy[keys["heading"]].format(receiver=receiver)
+    many = len(people) > 1
+    body = copy[keys["many_body"] if many else keys["body"]].format(receiver=receiver)
+    hint = (copy[f"{kind}_hint_many"] if many else copy[f"{kind}_hint"]).format(receiver=receiver)
+    hello = (copy["hello_many"].format(names=_join_names([p["name"] for p in people], copy))
+             if many else copy["hello"].format(name=people[0]["name"]))
+
+    safe_text = html.escape(text, quote=True)
+    label = copy["note_by"] if kind == "note" else copy["wishlist_by"].format(receiver=receiver)
+    quote = (f'      <div style="margin:0 0 22px;padding:14px 18px;background:#eef5f1;\n'
+             f'border-left:3px solid {_GOLD};border-radius:0 14px 14px 0">\n'
+             f'        <p style="margin:0 0 6px;font-size:11px;letter-spacing:.18em;\n'
+             f'text-transform:uppercase;color:{_PINE}">{html.escape(label)}</p>\n'
+             f'        <p style="margin:0;font-size:16px;line-height:1.6;color:{_PINE_DARK};\n'
+             f'white-space:pre-wrap">{safe_text}</p>\n'
+             f'      </div>')
+
+    text_lines = [hello, body]
+    text_lines.append(copy["note_quote"].format(note=text) if kind == "note"
+                      else f'{copy["wishlist_quote"].format(receiver=receiver)}\n{text}')
+    text_lines.append(hint)
+
+    links, blocks = [], []
+    for person in people:
+        safe_link = html.escape(person["link"], quote=True)
+        link_label = copy["button"] if not many else copy["link_button"].format(name=person["name"])
+        blocks.append(f'      <p style="margin:0 0 4px">\n'
+                      f'        <a href="{safe_link}" style="{_BUTTON}">{html.escape(link_label)}</a>'
+                      f'\n      </p>\n'
+                      f'      <p style="margin:0 0 14px;font-size:12px;word-break:break-all;'
+                      f'color:{_PINE}">\n'
+                      f'        <a href="{safe_link}" style="color:{_PINE}">'
+                      f'{html.escape(person["link"])}</a>\n      </p>')
+        text_lines.append(f"{copy['link_label'].format(name=person['name'])}\n{person['link']}")
+
+    content = (f'      <p style="margin:0 0 14px">{html.escape(hello)}</p>\n'
+               f'      <p style="margin:0 0 22px">{html.escape(body)}</p>\n'
+               + quote
+               + f'      <p style="margin:0 0 22px;color:{_PINE};font-size:13px">'
+                 f'{html.escape(hint)}</p>\n'
+               + "\n".join(blocks))
+    if opt_out:
+        content += _opt_out_html(copy, kind, opt_out)
+        text_lines.append(f'{copy[f"opt_out_{kind}"]}\n{opt_out}')
+    return _email_shell(copy=copy, title=title, heading=heading, subject=subject,
+                        assets_base=assets_base, privacy=copy[f"privacy_{kind}"],
+                        content_html=content, text_lines=text_lines)
+
+
+def _opt_out_html(copy: dict[str, str], kind: str, opt_out: str) -> str:
+    """The footer that lets a household silence these mails, in the mail's own language.
+
+    Small and last on purpose: it must be findable without being the subject of a mail that exists to
+    tell a family something good. The URL is repeated as text under the button for the same reason the
+    participant links are — plain-text clients and stubborn forwarders.
+    """
+    safe = html.escape(opt_out, quote=True)
+    return (f'\n      <p style="margin:22px 0 4px;padding-top:14px;border-top:1px solid #e6ece8;'
+            f'font-size:12px;color:{_PINE}">{html.escape(copy[f"opt_out_{kind}"])}\n'
+            f'        <a href="{safe}" style="color:{_PINE_DARK};font-weight:600">'
+            f'{html.escape(copy[f"opt_out_link_{kind}"])}</a></p>\n'
+            f'      <p style="margin:0;font-size:11px;word-break:break-all;color:{_PINE}">\n'
+            f'        <a href="{safe}" style="color:{_PINE}">{html.escape(opt_out)}</a></p>')
+
+
+def build_note_email(receiver: str, note: str, people: list[dict[str, str]], event_title: str,
+                     language: str, assets_base: str = "", opt_out: str = "") -> dict[str, str]:
+    """The co-giver notification: the note quoted in the mail, signed Anonymous."""
+    return build_update_mail("note", receiver, note, people, event_title, language,
+                             assets_base=assets_base, opt_out=opt_out)
+
+
+def build_wishlist_email(receiver: str, wishlist: str, people: list[dict[str, str]],
+                         event_title: str, language: str, assets_base: str = "",
+                         opt_out: str = "") -> dict[str, str]:
+    """The list-change notification: the wishlist quoted in the mail, under its owner's name."""
+    return build_update_mail("wishlist", receiver, wishlist, people, event_title, language,
+                             assets_base=assets_base, opt_out=opt_out)
+
+
 def _all_participants(conn: sqlite3.Connection, draw_id: int | None = None) -> list[dict[str, Any]]:
     target = select_draw_id(conn, draw_id)
     return [
@@ -1949,6 +2272,614 @@ def send_link_emails(conn: sqlite3.Connection, participants: list[dict[str, Any]
         "messages": messages,
         "results": results,
     }
+
+
+# --------------------------------------------------------------------------- #
+# The two automatic mails: the app mailing households by itself
+# --------------------------------------------------------------------------- #
+#
+# A note on a card only helps a household that opens the card. The family that is already in the store
+# with the same child's wishlist open on their phone is exactly the one that will not, so the sentence
+# has to arrive on its own — and so does a gift list that just changed, which is the same news seen
+# from the other end of the pairing. Everything about this path is deliberately narrower than the
+# sends above: it is not organizer-triggered, it has no report to show anybody, and each mail's whole
+# audience is one person's other givers.
+
+def note_recipients(conn: sqlite3.Connection, receiver_id: int,
+                    author_ids: set[int]) -> list[dict[str, Any]]:
+    """The mailboxes a new note about this person has to reach, bundled one per address.
+
+    Three exclusions, each needed on its own: the authors' rows are dropped in SQL, the authors'
+    *addresses* are dropped after grouping (two households at one mailbox is a normal family fact, and
+    mailing a household a sentence it can already read on its own screen is the noise that makes
+    families stop reading the other mails), and a relative who switched these mails off is not asked
+    again — the `note_mail` flag is theirs, set from the link at the bottom of one of these mails.
+
+    The author ids come as a set because a wishlist mail has more than one person to exclude: it is
+    sent by the person, and the person is never a recipient of mail about their own list.
+    """
+    if not author_ids:
+        return []
+    marks = ", ".join("?" * len(author_ids))
+    people = [
+        {"id": row["id"], "name": row["name"], "token": row["token"], "email": row["email"] or ""}
+        for row in conn.execute(
+            f"SELECT p.id, p.name, p.token, p.email FROM assignments a "
+            f"JOIN participants p ON p.id = a.giver_id "
+            f"WHERE a.receiver_id = ? AND a.giver_id NOT IN ({marks}) AND p.note_mail = 1 "
+            "ORDER BY p.id",
+            (receiver_id, *author_ids),
+        )
+    ]
+    groups = _group_by_address(people)
+    author_emails = {
+        (row["email"] or "").strip().lower()
+        for row in conn.execute(f"SELECT email FROM participants WHERE id IN ({marks})",
+                                tuple(author_ids))
+    }
+    author_emails.discard("")
+    return [group for group in groups if group["address"].strip().lower() not in author_emails]
+
+
+def wishlist_recipients(conn: sqlite3.Connection, owner_id: int) -> list[dict[str, Any]]:
+    """The mailboxes that have to hear that this person's ideas changed.
+
+    Exactly the givers currently holding that person, which is the set that can *use* the news: the
+    whole reason the wishlist is on the card is so the giver can shop, and a list that moved while
+    nobody was looking is a gift that misses. Nobody else gets it — the other givers of a child are
+    told about notes, not about the child's own list, and a person is never mailed about their own.
+
+    The same `wishlist_mail` switch silences this mail per person, and the owner's own address is
+    dropped: a couple where one partner edits the list must not receive the edit at home.
+    """
+    people = [
+        {"id": row["id"], "name": row["name"], "token": row["token"], "email": row["email"] or ""}
+        for row in conn.execute(
+            "SELECT p.id, p.name, p.token, p.email FROM assignments a "
+            "JOIN participants p ON p.id = a.giver_id "
+            "WHERE a.receiver_id = ? AND a.giver_id <> ? AND p.wishlist_mail = 1 ORDER BY p.id",
+            (owner_id, owner_id),
+        )
+    ]
+    groups = _group_by_address(people)
+    owner_email = (conn.execute("SELECT email FROM participants WHERE id = ?",
+                                (owner_id,)).fetchone()["email"] or "").strip().lower()
+    if owner_email:
+        groups = [group for group in groups
+                  if group["address"].strip().lower() != owner_email]
+    return groups
+
+
+def deliver_note_email(group: dict[str, Any], receiver_id: int, receiver_name: str,
+                       note_text: str, event_title: str, language: str, base_url: str,
+                       opt_out: str = "") -> bool:
+    """Send one note notification to one mailbox. True when the mail left.
+
+    Mirrors `deliver_household_email` on everything that protects the family's inbox — one mail per
+    mailbox, the shared send spacing, a refusal to mail unreachable links — and differs on two things:
+    it takes no connection, and it never touches `email_sent_at`. That column is the roster's "has this
+    person been invited yet", and a coordination note is not an invitation; a parent who gets three
+    note mails must not turn the console's send-all into a no-op.
+
+    Never raises. A note that was saved is a note that was saved, and the family's mail server is not
+    allowed to make the participant's page show an error for a write that worked.
+    """
+    people, address = group["people"], group["address"]
+    if not address or not _sendable_email(address):
+        return False
+    links = [{"name": person["name"], "link": participant_link(base_url, person["token"])}
+             for person in people]
+    content = build_note_email(receiver_name, note_text, links, event_title, language,
+                               assets_base=base_url, opt_out=opt_out)
+    ids = [person["id"] for person in people]
+    _throttle_before_send(address.lower())
+    try:
+        message_id = send_email(to=address, subject=content["subject"], html_body=content["html"],
+                                text_body=content["text"],
+                                ref_id="+".join(f"gift-exchange-note-{person_id}"
+                                                for person_id in ids))
+    except EmailSendError as error:
+        audit("note_email_failed", participant_ids=",".join(map(str, ids)),
+              receiver_id=receiver_id, status=error.status, error=error.message[:120])
+        return False
+    audit("note_email_sent", participant_ids=",".join(map(str, ids)),
+          receiver_id=receiver_id, people=len(people), message_id=message_id or None)
+    return True
+
+
+def mail_payload(conn: sqlite3.Connection, kind: str, author_id: int,
+                 subject_id: int) -> Optional[dict[str, Any]]:
+    """What the mail says, read at the moment its window closes rather than at the write.
+
+    Twenty minutes is long enough for the roster, the console's language or the pairing itself to move,
+    so nothing here is remembered from the save. `None` means there is nothing to tell: the note was
+    cleared in the meantime, the wishlist was emptied, or the person is gone from the draw. Silence is
+    the right answer in every one of those cases — a deleted sentence tells nobody anything, and "the
+    note is gone" is not something a relative can act on in a store aisle.
+    """
+    if kind == "note":
+        row = conn.execute(
+            "SELECT n.text, r.name AS subject_name, g.draw_id FROM notes n "
+            "JOIN participants g ON g.id = n.author_id "
+            "JOIN participants r ON r.id = n.receiver_id "
+            "WHERE n.author_id = ? AND n.receiver_id = ?", (author_id, subject_id)).fetchone()
+    else:
+        row = conn.execute("SELECT wishlist AS text, name AS subject_name, draw_id FROM participants "
+                           "WHERE id = ?", (author_id,)).fetchone()
+    if row is None or not row["text"].strip():
+        return None
+    return {"kind": kind, "draw_id": row["draw_id"], "subject_name": row["subject_name"],
+            "text": row["text"], "author_id": author_id, "subject_id": subject_id}
+
+
+def mail_recipients(conn: sqlite3.Connection, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Who the mail goes to, read at send time like everything else about it."""
+    if payload["kind"] == "note":
+        return note_recipients(conn, payload["subject_id"], {payload["author_id"]})
+    return wishlist_recipients(conn, payload["author_id"])
+
+
+def deliver_wishlist_email(group: dict[str, Any], owner_name: str, wishlist: str, event_title: str,
+                           language: str, base_url: str, opt_out: str) -> bool:
+    """Send one wishlist-update mail to one mailbox. True when the mail left.
+
+    Same shape and same rules as `deliver_note_email`: never raises (a saved list is a saved list,
+    whatever the family's mail server does next), never touches `email_sent_at` (an update mail is not
+    an invitation, and a grandparent who gets three of them must not turn the console's "send the
+    links" into a silent no-op), and one mail per mailbox with the shared spacing.
+    """
+    people, address = group["people"], group["address"]
+    if not address or not _sendable_email(address):
+        return False
+    links = [{"name": person["name"], "link": participant_link(base_url, person["token"])}
+             for person in people]
+    content = build_wishlist_email(owner_name, wishlist, links, event_title, language,
+                                   assets_base=base_url, opt_out=opt_out)
+    ids = [person["id"] for person in people]
+    _throttle_before_send(address.lower())
+    try:
+        message_id = send_email(to=address, subject=content["subject"], html_body=content["html"],
+                                text_body=content["text"],
+                                ref_id="+".join(f"gift-exchange-list-{person_id}"
+                                                for person_id in ids))
+    except EmailSendError as error:
+        audit("wishlist_email_failed", participant_ids=",".join(map(str, ids)),
+              owner_name=owner_name, status=error.status, error=error.message[:120])
+        return False
+    audit("wishlist_email_sent", participant_ids=",".join(map(str, ids)), people=len(people),
+          message_id=message_id or None)
+    return True
+
+
+def send_update_mail(conn: sqlite3.Connection, payload: dict[str, Any],
+                     groups: list[dict[str, Any]]) -> int:
+    """Mail one update to the mailboxes named for it. Returns the mails that left.
+
+    Quiet by design: `deliver_household_email` answers an organizer with skip rows the console can
+    show; this send has nobody watching it, so every refusal is a log line and nothing else.
+    """
+    base_url = mail_origin()
+    if not base_url:
+        # Same rule as every other send: a mail whose links point at a host this server cannot name
+        # would be an invitation to a 404.
+        audit("update_mail_no_base_url", kind=payload["kind"], draw_id=payload["draw_id"])
+        return 0
+    config_row = _load_config(conn, payload["draw_id"])
+    kind, draw_id = payload["kind"], payload["draw_id"]
+    sent = 0
+    for group in groups:
+        # Built per mailbox, because the link silences the mails for the people standing at that
+        # mailbox, and that set differs from one household to the next.
+        link = unsubscribe_link(conn, draw_id, base_url, [p["id"] for p in group["people"]], kind)
+        if kind == "note":
+            ok = deliver_note_email(group, payload["subject_id"], payload["subject_name"],
+                                    payload["text"], config_row["event_title"],
+                                    config_row["email_language"], base_url, link)
+        else:
+            ok = deliver_wishlist_email(group, payload["subject_name"], payload["text"],
+                                        config_row["event_title"], config_row["email_language"],
+                                        base_url, link)
+        if ok:
+            sent += 1
+    return sent
+
+
+def mail_origin() -> str:
+    """The origin a mailed link is built from when no request is asking — the worker's problem.
+
+    `mail_base_url` reads a request and refuses a loopback Host, because a participant's browser is what
+    normally names the server. A background tick has no Host at all, so the answer is the one the
+    deployment states in `PUBLIC_BASE_URL`, falling back to the origin this deployment is known by (the
+    same fallback the CSP and the template preview use, so the mail and the art cannot disagree).
+    """
+    return os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or KNOWN_PUBLIC_ORIGIN
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds")
+
+
+def _parse_iso(value: str) -> Optional[datetime]:
+    """A timestamp this code wrote, or None. A value that cannot be read is treated as "no clock yet",
+    the same fallback `updated_at` gets: a mail sent too early is a nuisance, a worker that dies on one
+    family's bad row is a bug."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
+def schedule_update_mail(conn: sqlite3.Connection, kind: str, author_id: int,
+                         subject_id: int) -> str:
+    """Decide when this change's mail goes out, and remember the time. Returns the due time.
+
+    Three rules, one expression:
+
+    * the window opens at `now + debounce` — the writer gets that long to finish the thought, and the
+      mail that leaves carries whatever the sentence says when the window closes;
+    * a change *inside* an already-open window does not push the window back. A relative editing six
+      times still produces one mail inside the first twenty minutes, and a client that saves forever
+      still delivers rather than starving;
+    * the cooldown is a floor, not a veto: nothing about the same change is mailed again before
+      `notified_at + cooldown`, and a pending send moves *to* that floor instead of being dropped, so
+      the final wording still gets told — it is just not told twice.
+
+    The due time lives in `mail_pending` rather than in a timer, so a container that restarts
+    mid-window still mails. Empty ids or an unknown kind return "" rather than raising: this runs after
+    a write that must not fail because of a mail.
+    """
+    if kind not in MAIL_KINDS:
+        return ""
+    row = conn.execute("SELECT notify_at, notified_at FROM mail_pending "
+                       "WHERE kind = ? AND author_id = ? AND subject_id = ?",
+                       (kind, author_id, subject_id)).fetchone()
+    now = datetime.now(timezone.utc)
+    due = _parse_iso(row["notify_at"]) if row and row["notify_at"] else None
+    if due is None:
+        due = now + timedelta(seconds=mail_debounce_s())
+    if row and row["notified_at"]:
+        last = _parse_iso(row["notified_at"])
+        if last is not None:
+            due = max(due, last + timedelta(seconds=mail_cooldown_s()))
+    due_at = _iso(due)
+    conn.execute(
+        "INSERT INTO mail_pending (kind, author_id, subject_id, notify_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(kind, author_id, subject_id) DO UPDATE SET notify_at = excluded.notify_at",
+        (kind, author_id, subject_id, due_at),
+    )
+    return due_at
+
+
+def _claim_due_mail(conn: sqlite3.Connection, kind: str, author_id: int, subject_id: int,
+                    when: str) -> bool:
+    """Claim one due mail for this tick: True when this connection is the one that sends it.
+
+    A compare-and-set rather than a read-then-write, because the row is the only lock available here:
+    `notify_at` is cleared only if it still holds a pending time. A background tick and a manual flush
+    then produce exactly one sender, and the other sees 0 rows. SQLite gives no transaction-level
+    guarantee in autocommit WAL mode, so this is the honest version of a lock — and it is what makes
+    the container's single-worker assumption an optimisation rather than a correctness requirement.
+    """
+    return conn.execute(
+        "UPDATE mail_pending SET notify_at = '', notified_at = ? "
+        "WHERE kind = ? AND author_id = ? AND subject_id = ? AND notify_at <> ''",
+        (when, kind, author_id, subject_id)).rowcount > 0
+
+
+def flush_due_update_mails(conn: sqlite3.Connection) -> int:
+    """Mail every change whose waiting window has closed. Returns the number of mails that left.
+
+    Three outcomes per due row, and each treats its own clock differently:
+
+    * nothing to tell — the note was cleared, the list emptied, or nobody is left who should hear: the
+      pending flag is cleared and nothing is mailed;
+    * the send budget is full: the row stays pending and tries again on the next tick. A refusal from
+      our own limiter is a delay, not a delivery failure, and a mail that arrives an hour late is
+      still a mail that arrives;
+    * a real attempt: the row is claimed **before** sending, which makes the path at-most-once. A
+      provider that refuses loses that one mail instead of re-mailing the family every tick until
+      Resend recovers — the relative can always save again to get it back, and a coordination mail
+      that repeats itself 45 seconds apart is worse than one that is missing.
+    """
+    if not email_enabled():
+        return 0
+    mark = _iso(datetime.now(timezone.utc))
+    due = conn.execute(
+        "SELECT kind, author_id, subject_id FROM mail_pending "
+        "WHERE notify_at <> '' AND notify_at <= ? ORDER BY notify_at", (mark,)).fetchall()
+    sent = 0
+    for row in due:
+        kind, author_id, subject_id = row["kind"], row["author_id"], row["subject_id"]
+        payload = mail_payload(conn, kind, author_id, subject_id)
+        groups = mail_recipients(conn, payload) if payload else []
+        if not payload or not groups:
+            conn.execute("UPDATE mail_pending SET notify_at = '' "
+                         "WHERE kind = ? AND author_id = ? AND subject_id = ?",
+                         (kind, author_id, subject_id))
+            audit("update_mail_no_recipients", kind=kind, author_id=author_id,
+                  subject_id=subject_id)
+            continue
+        # One budget for every mail this server sends, billed to the person whose change started it:
+        # the family's spam filter and Resend's free tier are sized for the total, and one relative
+        # editing their list forty times can only burn their own share of it.
+        if _email_budget_charge(f"{kind}:{author_id}", len(groups)):
+            audit("update_mail_budget_full", kind=kind, author_id=author_id, mailboxes=len(groups))
+            continue
+        if not _claim_due_mail(conn, kind, author_id, subject_id, mark):
+            continue
+        sent += send_update_mail(conn, payload, groups)
+    return sent
+
+
+_mail_stop = threading.Event()
+_mail_thread: Optional[threading.Thread] = None
+
+
+def _mail_worker_loop() -> None:
+    """The tick. `Event.wait` is the sleep, so a stop is immediate rather than up to one tick late."""
+    while not _mail_stop.wait(max(1.0, mail_tick_s())):
+        try:
+            conn = connect()
+            try:
+                sent = flush_due_update_mails(conn)
+            finally:
+                conn.close()
+            if sent:
+                audit("update_mails_flushed", mails=sent)
+        except Exception as error:
+            # A worker that dies quietly is worse than one that says so: the family's mail would simply
+            # stop, and the only symptom would be relatives never hearing what the others took.
+            audit("update_mail_worker_failed", error=type(error).__name__)
+
+
+def start_update_mail_worker() -> None:
+    """One daemon thread per process. Idempotent, because startup runs both at import (the test
+    client) and in the lifespan, and two threads would mail the same change twice.
+
+    The container runs `--workers 1`, which is what makes the claim above sufficient rather than merely
+    useful; with two processes on one SQLite file both would pick up the same pending row. The
+    Dockerfile's `--workers 1` comment is where that assumption is stated for the deployment.
+    """
+    global _mail_thread
+    if _mail_thread is not None:
+        return
+    _mail_stop.clear()
+    _mail_thread = threading.Thread(target=_mail_worker_loop, name="update-mails", daemon=True)
+    _mail_thread.start()
+
+
+def stop_update_mail_worker() -> None:
+    global _mail_thread
+    if _mail_thread is None:
+        return
+    _mail_stop.set()
+    _mail_thread.join(timeout=5)
+    _mail_thread = None
+
+
+# --- the unsubscribe link in those mails ---------------------------------------- #
+#
+# Both automatic mails can be silenced by the person who receives them, and the way to do that has to
+# work for a relative standing in a store: one link in the mail, one button, no login. It cannot carry
+# the participant's own token either — that string is the credential for their whole page (their list,
+# their pick, their photos), and a footer link whose only job is to quiet an inbox has no business
+# travelling in a mail that forwards easily. So the link carries a signature of its own, minted from a
+# per-draw secret, naming the people, the kind of mail, and nothing else.
+
+UNSUBSCRIBE_PATH = "/notifications"
+UNSUBSCRIBE_TOKEN_TTL_S = 400 * 24 * 3600      # one family's season, with room to spare
+
+
+def mail_secret(conn: sqlite3.Connection, draw_id: int) -> str:
+    """The draw's signing key for unsubscribe links, minted the first time one is needed.
+
+    Per draw and stored, not derived from the session secret: rotating the admin password or restarting
+    the container must not strand a link already sitting in a relative's inbox, and a link from last
+    season must not be able to silence this one.
+    """
+    row = conn.execute("SELECT mail_secret FROM draws WHERE id = ?", (draw_id,)).fetchone()
+    if row is None:
+        return ""
+    if row["mail_secret"]:
+        return row["mail_secret"]
+    secret = secrets.token_hex(32)
+    conn.execute("UPDATE draws SET mail_secret = ? WHERE id = ?", (secret, draw_id))
+    return secret
+
+
+def unsubscribe_token(conn: sqlite3.Connection, draw_id: int, participant_ids: list[int],
+                      kind: str) -> str:
+    """A signed link token for one mailbox: the people at it, the kind of mail, an expiry.
+
+    The payload shape is the session token's (base64 body, HMAC signature) because the app already owns
+    that pattern and the properties needed here are the same: unguessable, verifiable without a session,
+    and dead once its secret or its season is gone. It is not a capability to *see* anything — the only
+    thing it can do is flip one's own mail flag.
+    """
+    secret = mail_secret(conn, draw_id)
+    if not secret:
+        return ""
+    body = base64.urlsafe_b64encode(json.dumps(
+        {"p": sorted(participant_ids), "k": kind, "d": draw_id,
+         "e": int(time.time()) + UNSUBSCRIBE_TOKEN_TTL_S},
+        separators=(",", ":"), sort_keys=True).encode()).decode().rstrip("=")
+    signature = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{body}.{signature}"
+
+
+def read_unsubscribe_token(conn: sqlite3.Connection, token: str) -> Optional[dict[str, Any]]:
+    """The people and the kind behind a link token, or None if it is not one of ours.
+
+    The signature is compared before the payload is believed, and the draw is loaded from the payload's
+    own id so the secret that signed it is the secret that is checked — a token from a deleted draw
+    simply stops working, which is the right answer for a link whose family is gone.
+    """
+    body, _, signature = token.partition(".")
+    if not body or not signature:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(body + "==").decode())
+        draw_id = int(payload["d"])
+        kind = str(payload["k"])
+        participant_ids = [int(person) for person in payload["p"]]
+        expires = int(payload["e"])
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if kind not in MAIL_KINDS or not participant_ids or expires < int(time.time()):
+        return None
+    row = conn.execute("SELECT mail_secret FROM draws WHERE id = ?", (draw_id,)).fetchone()
+    if row is None or not row["mail_secret"]:
+        return None
+    expected = hmac.new(row["mail_secret"].encode(), body.encode(), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(signature, expected):
+        return None
+    return {"draw_id": draw_id, "kind": kind, "participant_ids": participant_ids}
+
+
+def unsubscribe_link(conn: sqlite3.Connection, draw_id: int, base_url: str,
+                     participant_ids: list[int], kind: str) -> str:
+    """The footer URL of one mail, or "" when this deployment cannot sign one.
+
+    Empty is not a cosmetic failure: `build_note_email` and `build_wishlist_email` drop the footer
+    entirely rather than print a link that 404s, so a mail whose opt-out cannot be honoured does not
+    promise one.
+    """
+    token = unsubscribe_token(conn, draw_id, participant_ids, kind)
+    return f"{base_url}{UNSUBSCRIBE_PATH}/{token}" if token else ""
+
+
+
+# --------------------------------------------------------------------------- #
+# The link at the bottom of an automatic mail
+# --------------------------------------------------------------------------- #
+#
+# One page, one button, no login. It exists because a mail a family cannot silence is a mail that
+# trains the family to stop reading the others, and because the person who receives it is standing in
+# a store, not at a desk with their secret link. The token is not a participant token: it names the
+# people at one mailbox, the kind of mail, and an expiry, signed with the draw's own key. It can do
+# exactly one thing, and it cannot read anything.
+
+UNSUBSCRIBE_STRINGS = {
+    "fr": {
+        "title": "Les courriels automatiques du tirage",
+        "lead": ("Ce lien règle seulement les deux courriels automatiques de ce tirage. Il ne donne "
+                 "accès à rien d’autre."),
+        "kind_note": "Notes des autres familles",
+        "kind_wishlist": "Listes d’idées modifiées",
+        "on": "Allumés",
+        "off": "Éteints",
+        "turn_on": "Rallumer ce courriel",
+        "turn_off": "Éteindre ce courriel",
+        "note": ("Éteint pour les personnes de cette adresse seulement. Rien ne change ailleurs : la "
+                 "note et la liste restent sur votre carte."),
+        "foot": ("Gardez ce lien : il fonctionne encore après un redémarrage du site. Pour tout "
+                 "raviver, ouvrez votre lien de tirage et cochez les deux cases."),
+        "bad_link": ("Ce lien n’est plus valide — il a expiré ou il vient d’un autre tirage. Rien "
+                     "n’a été changé."),
+    },
+    "en": {
+        "title": "This draw’s automatic emails",
+        "lead": "This link only sets the two automatic emails of this draw. It opens nothing else.",
+        "kind_note": "Notes from the other households",
+        "kind_wishlist": "Changed gift lists",
+        "on": "On",
+        "off": "Off",
+        "turn_on": "Turn this email back on",
+        "turn_off": "Switch this email off",
+        "note": ("Switched off for the people at this address only. Nothing else changes: the note and "
+                 "the list stay on your card."),
+        "foot": ("Keep this link: it still works after the site restarts. To turn everything back on, "
+                 "open your draw link and tick both boxes."),
+        "bad_link": "This link no longer works — it expired or it belongs to another draw. Nothing "
+                    "was changed.",
+    },
+}
+
+
+def _mail_flags(conn: sqlite3.Connection, participant_ids: list[int]) -> dict[str, bool]:
+    """Do these people currently receive each kind of automatic mail? True when any of them does.
+
+    A household, not a person: the mail goes to one address, so it is worth sending while anybody at
+    that address still wants it, and switching it off there means switching it off for the mailbox.
+    """
+    if not participant_ids:
+        return {"note": False, "wishlist": False}
+    marks = ", ".join("?" * len(participant_ids))
+    row = conn.execute(
+        f"SELECT MAX(note_mail) AS note, MAX(wishlist_mail) AS wishlist FROM participants "
+        f"WHERE id IN ({marks})", tuple(participant_ids)).fetchone()
+    return {"note": bool(row["note"]), "wishlist": bool(row["wishlist"])}
+
+
+def unsubscribe_page(token: str, state: dict[str, bool], language: str, note: str = "") -> str:
+    """The one page those mail links open: a sentence and two buttons, in the event's language.
+
+    Server-rendered rather than a route inside the single-page app on purpose. The app's page needs a
+    participant token to show anything, and this visitor arrived with a different, far weaker
+    credential — a link that may only quiet an inbox. Standing them in the same page would mean either
+    teaching that page a second kind of visitor, or handing the weaker credential a view of what only
+    the stronger one can see.
+
+    No image, no font, no script: the page has to survive a mail client's web preview and a phone on
+    hotel WiFi, and the CSP this server sends would refuse the rest of it anyway.
+    """
+    copy = UNSUBSCRIBE_STRINGS[language if language in UNSUBSCRIBE_STRINGS else "fr"]
+    rows = []
+    for kind in MAIL_KINDS:
+        on = state.get(kind, True)
+        action = f"{UNSUBSCRIBE_PATH}/{html.escape(token)}?enable={0 if on else 1}"
+        rows.append(
+            f'<li><span>{html.escape(copy[f"kind_{kind}"])} — '
+            f'{html.escape(copy["on"] if on else copy["off"])}</span>'
+            f'<form method="post" action="{action}">'
+            f'<button type="submit">{html.escape(copy["turn_off"] if on else copy["turn_on"])}</button>'
+            f'</form></li>')
+    return f"""<!doctype html>
+<html lang="{language}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(copy["title"])}</title>
+<style>
+ body{{margin:0;padding:32px 20px;background:#faf7f2;color:#143c2e;
+      font:16px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif}}
+ main{{max-width:34rem;margin:0 auto;background:#fff;border:1px solid #b3d0c2;border-radius:18px;
+      padding:26px}}
+ h1{{font-size:21px;margin:0 0 10px}}
+ p{{margin:0 0 18px;color:#2f6b52}}
+ ul{{list-style:none;margin:0;padding:0}}
+ li{{display:flex;gap:14px;align-items:center;justify-content:space-between;
+     border-top:1px solid #e6ece8;padding:14px 0;flex-wrap:wrap}}
+ button{{border:0;border-radius:999px;padding:10px 16px;background:#143c2e;color:#fff;
+         font:inherit;cursor:pointer}}
+ .note{{background:#eef5f1;border-left:3px solid #d4af62;border-radius:0 10px 10px 0;
+        padding:12px 14px;margin:0 0 18px;font-size:15px}}
+ .foot{{font-size:13px;color:#2f6b52}}
+</style></head><body><main>
+<h1>{html.escape(copy["title"])}</h1>
+<p>{html.escape(copy["lead"])}</p>
+{f'<div class="note">{html.escape(note)}</div>' if note else ''}
+<ul>{''.join(rows)}</ul>
+<p class="foot">{html.escape(copy["foot"])}</p>
+</main></body></html>"""
+
+
+def _unsubscribe_target(conn: sqlite3.Connection, token: str):
+    """The people, the draw and the language behind a mail link, or None if the link is not ours.
+
+    Participants that no longer exist are dropped rather than fatal: a relative removed from the roster
+    after the mail was sent simply stops being part of the switch. An empty list is treated like a bad
+    link, because there is nothing left to change.
+    """
+    claim = read_unsubscribe_token(conn, token)
+    if claim is None:
+        return None
+    marks = ", ".join("?" * len(claim["participant_ids"]))
+    rows = conn.execute(f"SELECT id, name FROM participants WHERE id IN ({marks}) ORDER BY id",
+                        tuple(claim["participant_ids"])).fetchall()
+    if not rows:
+        return None
+    config_row = _load_config(conn, claim["draw_id"])
+    return {"claim": claim, "people": rows, "language": config_row["email_language"]}
 
 
 # --------------------------------------------------------------------------- #
@@ -2098,7 +3029,10 @@ class EmailPreviewRequest(BaseModel):
     meant to be screenshot-able, and real names should not end up in one. `links` picks the
     template — one link, or the household mail that carries several people's links in one mail."""
     language: Optional[Literal["fr", "en"]] = None
-    state: Literal["pending", "ready", "reminder"] = "ready"
+    # `note` is not a state of the draw: it is the fourth mail this app can put in an envelope, the one
+    # it sends by itself when a co-giver writes a note. It is previewable for the same reason the
+    # others are — the organizer should see what lands in a relative's inbox before a relative does.
+    state: Literal["pending", "ready", "reminder", "note", "wishlist"] = "ready"
     links: int = Field(default=1, ge=1, le=len(PREVIEW_NAMES))
 
 
@@ -2110,11 +3044,13 @@ class EmailPreviewRequest(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    start_update_mail_worker()
     if using_default_password():
         audit("warning", message="ADMIN_PASSWORD is unset, blank, or the default 'admin'. Set a real "
                                  "password before sharing links; while it is blank the organizer "
                                  "console refuses every login")
     yield
+    stop_update_mail_worker()
 
 
 # No docs UI and no schema route: `/docs`, `/redoc` and `/openapi.json` are all unanswered, so the
@@ -2775,15 +3711,32 @@ def reset_draw(
 # --------------------------------------------------------------------------- #
 
 
-def _email_rate_check(request: Request, attempts: int) -> None:
-    """Sends are the one admin action with a blast radius (twelve relatives, one mis-click),
-    so they get their own budget on top of the general API limit."""
-    ip = client_ip(request)
+def _email_budget_charge(identity: str, attempts: int) -> int:
+    """Charge `attempts` sends against one limiter bucket. Returns 0, or the seconds to wait.
+
+    One counter for every mail this server sends — the console's bulk send, the reminders, the note
+    notifications — because the family's spam filter and Resend's free tier are sized for the total,
+    not per feature. What differs is *who is billed*: the organizer's client IP for a send they clicked,
+    the participant who wrote a note for a mail that goes to other people's mailboxes.
+    """
     for _ in range(attempts):
-        allowed, retry = LIMITER.hit("email", ip, EMAIL_SEND_LIMIT)
+        allowed, retry = LIMITER.hit("email", identity, EMAIL_SEND_LIMIT)
         if not allowed:
-            audit("email_rate_limited", ip=ip)
-            raise _too_many(retry)
+            audit("email_rate_limited", bucket=identity)
+            return retry
+    return 0
+
+
+def _email_rate_check(request: Request, attempts: int, bucket: Optional[str] = None) -> None:
+    """Sends are the one admin action with a blast radius (twelve relatives, one mis-click),
+    so they get their own budget on top of the general API limit.
+
+    `bucket` overrides who is charged — see `_email_budget_charge`.
+    """
+    identity = bucket if bucket is not None else client_ip(request)
+    retry = _email_budget_charge(identity, attempts)
+    if retry:
+        raise _too_many(retry)
 
 
 def _send_rows_or_422(request: Request, conn: sqlite3.Connection, people: list[dict[str, Any]],
@@ -2915,10 +3868,30 @@ def email_preview(
     # 127.0.0.1 while the mail itself carries the real hostname), and the preview stops being proof.
     base_url = mail_base_url(request) or KNOWN_PUBLIC_ORIGIN
     sample = "00000000-0000-0000-0000-000000000000"
-    people = [{"name": name, "link": participant_link(base_url, sample)}
-              for name in PREVIEW_NAMES[:max(1, payload.links)]]
-    content = build_links_email(people, config_row["event_title"], language, payload.state,
-                                assets_base=base_url)
+    automatic = payload.state in ("note", "wishlist")
+    # Both automatic mails are read by somebody else, so their sample reader is deliberately not the
+    # person the mail is about: a preview that looked like the gift's own recipient reading their
+    # surprise would teach the wrong lesson about who receives what.
+    names = (PREVIEW_NAMES[1:1 + max(1, payload.links)] if automatic
+             else PREVIEW_NAMES[:max(1, payload.links)])
+    people = [{"name": name, "link": participant_link(base_url, sample)} for name in names]
+    if automatic:
+        french = language == "fr"
+        # The footer link is signed for participant 0, a person this database has never heard of. That
+        # is on purpose: the preview has no participants, and a sample link that opens the real page
+        # and reports "this link is no longer valid" is the truth about a sample link — showing no
+        # footer at all would hide the one part of these mails a family may need to find.
+        opt_out = unsubscribe_link(conn, config_row["id"], base_url, [0], payload.state)
+        text = (PREVIEW_NOTE if french else PREVIEW_NOTE_EN) if payload.state == "note" \
+            else (PREVIEW_WISHLIST if french else PREVIEW_WISHLIST_EN)
+        content = (build_note_email(PREVIEW_NAMES[0], text, people, config_row["event_title"],
+                                    language, assets_base=base_url, opt_out=opt_out)
+                   if payload.state == "note" else
+                   build_wishlist_email(PREVIEW_NAMES[0], text, people, config_row["event_title"],
+                                        language, assets_base=base_url, opt_out=opt_out))
+    else:
+        content = build_links_email(people, config_row["event_title"], language, payload.state,
+                                    assets_base=base_url)
     audit("email_previewed", ip=client_ip(request), language=language, state=payload.state,
           links=len(people))
     return {"status": "OK", "language": language, "state": payload.state,
@@ -2930,11 +3903,61 @@ def email_preview(
 # --------------------------------------------------------------------------- #
 
 
+@app.get(UNSUBSCRIBE_PATH + "/{token}", dependencies=[Depends(enforce_api_limit)])
+def unsubscribe_form(request: Request, token: str,
+                     conn: sqlite3.Connection = Depends(get_db)) -> HTMLResponse:
+    """The page a mail link opens: what these mails currently do for this mailbox, and how to change it.
+
+    It only asks. Every state change lives behind the POST on this same URL, because a mail client's
+    link prefetcher or a security scanner following the URL must not be able to change a family's
+    settings — the one rule a token in a URL can never relax by itself.
+    """
+    target = _unsubscribe_target(conn, token)
+    if target is None:
+        return HTMLResponse(unsubscribe_page("", {}, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
+                            status_code=200)
+    flags = _mail_flags(conn, [person["id"] for person in target["people"]])
+    return HTMLResponse(unsubscribe_page(token, flags, target["language"]))
+
+
+@app.post(UNSUBSCRIBE_PATH + "/{token}", dependencies=[Depends(enforce_api_limit)])
+def unsubscribe_set(request: Request, token: str, enable: int = 0,
+                      conn: sqlite3.Connection = Depends(get_db)) -> HTMLResponse:
+    """Switch one kind of automatic mail on or off for the mailbox that asked.
+
+    `enable` comes from the button that was pressed, and the token says which people and which kind —
+    so the page cannot be pointed at somebody else's settings, and one kind cannot be switched while the
+    other is being discussed.
+    """
+    target = _unsubscribe_target(conn, token)
+    if target is None:
+        return HTMLResponse(unsubscribe_page("", {}, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
+                            status_code=200)
+    claim = target["claim"]
+    column = "note_mail" if claim["kind"] == "note" else "wishlist_mail"
+    marks = ", ".join("?" * len(claim["participant_ids"]))
+    conn.execute(
+        f"UPDATE participants SET {column} = ? WHERE id IN ({marks})",
+        (1 if enable else 0, *claim["participant_ids"]))
+    audit("update_mail_opt_out", kind=claim["kind"], draw_id=claim["draw_id"],
+          participant_ids=",".join(map(str, claim["participant_ids"])), enabled=bool(enable),
+          ip=client_ip(request))
+    flags = _mail_flags(conn, [person["id"] for person in target["people"]])
+    return HTMLResponse(unsubscribe_page(token, flags, target["language"],
+                                         UNSUBSCRIBE_STRINGS[target["language"]
+                                                              if target["language"]
+                                                              in UNSUBSCRIBE_STRINGS
+                                                              else "fr"]["note"]))
+
+
 def _participant_by_token(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
     # Only what the two token routes read. `token` itself is not selected: the row was found by it,
     # and a projection that carries a credential is one leak away from being logged or serialized.
+    # The two mail switches are selected because the participant's own page is where they are read and
+    # set — they say nothing about anybody else's draw, which is why they are safe to carry.
     row = conn.execute(
-        "SELECT id, draw_id, name, role, wishlist, viewed_at FROM participants WHERE token = ?",
+        "SELECT id, draw_id, name, role, wishlist, viewed_at, note_mail, wishlist_mail "
+        "FROM participants WHERE token = ?",
         (token,),
     ).fetchone()
     if row is None:
@@ -3005,6 +4028,9 @@ def get_draw(
                 "wishlist": participant["wishlist"],
                 # Photos are the person's own here: before the draw there is nobody else's to show.
                 "images": _image_list(conn, participant["id"]),
+                # The two automatic mails, as this person's own switches. They are here even before the
+                # draw so the settings panel is one panel and not a surprise that appears at draw time.
+                "mail": _mail_flags(conn, [participant["id"]]),
             },
         }
 
@@ -3038,6 +4064,7 @@ def get_draw(
             "role": participant["role"],
             "wishlist": participant["wishlist"],
             "images": _image_list(conn, participant["id"]),
+            "mail": _mail_flags(conn, [participant["id"]]),
         },
         "assignments": [
             {
@@ -3054,6 +4081,33 @@ def get_draw(
             for row in rows
         ],
     }
+
+
+class MailPreferences(BaseModel):
+    """The two automatic mails, as one person's own inbox switches."""
+    note: bool
+    wishlist: bool
+
+
+@app.put("/api/draw/{token}/mail", dependencies=[Depends(enforce_draw_limit)])
+def set_mail_preferences(
+    token: str,
+    payload: MailPreferences,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Which automatic mails this person wants. Nothing else on the page depends on this.
+
+    The same switches exist at the bottom of the mails themselves, and this route is where they are
+    turned back on: a link in an inbox is the only way to stop a mail, so it should not be the only way
+    to start one again either.
+    """
+    participant = _participant_by_token(conn, token)
+    conn.execute("UPDATE participants SET note_mail = ?, wishlist_mail = ? WHERE id = ?",
+                 (1 if payload.note else 0, 1 if payload.wishlist else 0, participant["id"]))
+    audit("mail_preferences", ip=client_ip(request), participant_id=participant["id"],
+          draw_id=participant["draw_id"], note=payload.note, wishlist=payload.wishlist)
+    return {"status": "OK", "mail": _mail_flags(conn, [participant["id"]])}
 
 
 @app.put("/api/draw/{token}/note", dependencies=[Depends(enforce_draw_limit)])
@@ -3076,9 +4130,12 @@ def save_note(
     * an empty text deletes the note rather than leaving a blank line on a relative's card.
 
     The response is the note list for that person, so the page can repaint without a round trip. The
-    other household sees it on their next load; there is no push, and a family coordinating gift money
-    over an afternoon will reload. Nothing about the note's author is ever returned, so this endpoint
-    cannot be used to ask "did Mario write something?" — the answer is always the same anonymous list.
+    other households see it on their next load *and* get one email each about it, whenever this write
+    actually changed something: a note sitting on a card is worth nothing to the relative already in
+    the store with three wishlists open on their phone, and that is exactly who has to be told the
+    cookbook is taken. The mail quotes the sentence and says Anonymous, and nothing about the author is
+    ever returned or mailed, so this endpoint cannot be used to ask "did Mario write something?" — the
+    answer is always the same anonymous list.
     """
     participant = _participant_by_token(conn, token)
     if not conn.execute("SELECT is_locked FROM draws WHERE id = ?",
@@ -3092,23 +4149,35 @@ def save_note(
     if picked is None:
         raise HTTPException(status_code=404, detail=NOTE_NOT_A_PICK)
 
+    receiver_id = picked["receiver_id"]
+    # The note this write is about to replace, read once before it is replaced: a mail is planned only
+    # for a note that *changed*. A relative who opens the box, finds their own sentence still there and
+    # presses "Enregistrer" again has told the other households nothing.
+    previous = conn.execute("SELECT text FROM notes WHERE author_id = ? AND receiver_id = ?",
+                            (participant["id"], receiver_id)).fetchone()
+
     if payload.text:
         conn.execute(
             "INSERT INTO notes (author_id, receiver_id, text, updated_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(author_id, receiver_id) DO UPDATE SET text = excluded.text, "
             "updated_at = excluded.updated_at",
-            (participant["id"], picked["receiver_id"], payload.text, utc_now()),
+            (participant["id"], receiver_id, payload.text, utc_now()),
         )
     else:
         conn.execute("DELETE FROM notes WHERE author_id = ? AND receiver_id = ?",
-                     (participant["id"], picked["receiver_id"]))
-    # The note's text never reaches the log: it is family conversation, and the journal on a real
-    # host is readable by anyone who can read the database.
+                     (participant["id"], receiver_id))
+    # The mail is *scheduled*, not sent — see `schedule_update_mail`. The note box saves itself on every
+    # pause in the typing, so sending here would mail the family once per thought; the window also means
+    # the sentence that arrives is the one the relative settled on. The note's text never reaches the
+    # log (it is family conversation), but the time it is due at does, because that is what answers
+    # "why has nobody received it yet".
+    due_at = ""
+    if payload.text and (previous is None or previous["text"] != payload.text):
+        due_at = schedule_update_mail(conn, "note", participant["id"], receiver_id)
     audit("note_saved", ip=client_ip(request), participant_id=participant["id"],
-          draw_id=participant["draw_id"], cleared=not payload.text)
+          draw_id=participant["draw_id"], cleared=not payload.text, notify_at=due_at or None)
     return {"status": "OK",
-            "notes": _notes_map(conn, [picked["receiver_id"]], participant["id"])
-                     .get(picked["receiver_id"], [])}
+            "notes": _notes_map(conn, [receiver_id], participant["id"]).get(receiver_id, [])}
 
 
 @app.put("/api/draw/{token}/wishlist", dependencies=[Depends(enforce_draw_limit)])
@@ -3118,10 +4187,21 @@ def update_wishlist(
     conn: sqlite3.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     participant = _participant_by_token(conn, token)
+    previous = conn.execute("SELECT wishlist FROM participants WHERE id = ?",
+                            (participant["id"],)).fetchone()["wishlist"]
     conn.execute(
         "UPDATE participants SET wishlist = ? WHERE id = ?",
         (payload.wishlist, participant["id"]),
     )
+    # The same waiting rules as a note, for the same reason: this field saves itself while the person
+    # is still typing, and the households shopping from the list need the version they can use, not a
+    # mail per keystroke pause. Only a real change schedules anything, and an emptied list schedules
+    # nothing — a list that disappeared tells the givers nothing to buy.
+    due_at = ""
+    if payload.wishlist.strip() and payload.wishlist != previous:
+        due_at = schedule_update_mail(conn, "wishlist", participant["id"], participant["id"])
+    audit("wishlist_saved", participant_id=participant["id"], draw_id=participant["draw_id"],
+          cleared=not payload.wishlist.strip(), notify_at=due_at or None)
     return {"status": "OK", "wishlist": payload.wishlist}
 
 

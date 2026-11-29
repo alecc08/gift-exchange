@@ -1525,3 +1525,118 @@ reach back into the console that holds every link in the family), built by the s
 the copy button and the mail use. Stated plainly because it is the kind of change that gets misread as a
 privilege: this adds no access. The console is still pairing-blind and still has no route to a photo; the
 page that opens belongs to a link the organizer already owns.
+
+## Telling the other households: the two mails the app sends by itself (addendum, 2026-11-29)
+
+**The card was the whole channel, and the card is not in the store.** The notes addendum put a sentence
+on the recipient's card and made the page poll. That solves the household sitting at a kitchen table; it
+does not solve the one standing in an aisle with two wishlists open on a phone and no reason to reload a
+page. Same arithmetic as the notes' own justification — ten adults, two children's gifts each — and the
+conclusion is that a channel nobody is pulled to is a channel that arrives late. So the note now mails
+itself to the households that need it, and so does a gift list that just changed. These are the only two
+sends in this app with no organizer behind them, which is why most of this addendum is about restraint.
+
+**The mail carries the sentence, not a pointer to it.** The user-visible contract is the subject and one
+block: *Elina — une note vient d'être ajoutée*, then the note quoted in a gold-edged panel signed
+*Anonyme*. A mail that says "somebody wrote something, open your link" is the mail that fails exactly
+where the feature matters, so the text is in both parts, HTML and plain, and the link below it exists
+only so the reader can answer with their own note. Both automatic mails are built by one template
+(`build_update_mail`, with a thin wrapper each), on the shared shell, because the two differ only in
+whether the quotation is signed *Anonymous* or under its owner's name; and their quoted text is
+deliberately **not** linkified the way a wishlist's is on the page — a typed URL becoming a clickable
+link inside somebody's inbox is a promise this feature never made.
+
+**The audience is three exclusions, and each one is needed on its own.** Every other giver of that
+person: never the author, whose row is dropped in SQL; never the author's *mailbox*, dropped after
+household grouping, because a couple can both draw the same cousin and mailing a household its own
+anonymous sentence is the noise that makes families stop reading the other mails; and never the person
+the note is about, which is the same rule the card already keeps — three households planning a child's
+gift do not plan it in front of the child. Nothing is mailed for a pick with one giver: `note_recipients`
+comes back empty and there is nobody to tell, which is the same reason the note box itself stays hidden.
+
+**A mail fires on a change, not on a click.** `save_note` reads the stored text first and only plans a
+mailing when the new text differs. A relative who opens the box, finds their own sentence where they left
+it and presses *Enregistrer* again has told the family nothing. Clearing a note mails nothing either —
+there is no sentence to quote, and "the note is gone" is not information anybody can act on.
+
+**No name, no id, no timestamp — the card's anonymity rule, in an email.** The mail says *Anonyme* and
+that is all. The timestamp is the one a helpful future field would add ("Note ajoutée à 14:02"), and the
+notes addendum already explained why it cannot exist: with two co-givers, arrival order *is* the pairing.
+So the test reads `updated_at` out of the database and fails if that string appears anywhere in a mail —
+which is also why the mail's own send time is not put in a header the app controls.
+
+**A note mail is not an invitation, so it stamps nothing.** `email_sent_at` is the console's "has this
+person been invited yet", and the roster's *Envoyer les liens* keys its decisions off it. Three note mails
+to a grandparent's mailbox must not turn that column green and silently skip the household that was never
+invited. `deliver_note_email` therefore mirrors `deliver_household_email` on everything that protects an
+inbox — one mail per mailbox, the shared address spacing, no mail when the server cannot name its own
+public address — and writes no stamp.
+
+**The budget is shared, and billed to the person who changed something.** Note and list sends draw on the
+same `EMAIL_RATE_LIMIT` counter as the link mails and the reminders (the family's spam filter and
+Resend's free tier are sized for the total, not per feature), but the bucket is keyed by *participant* —
+`note:<id>`, `wishlist:<id>` — rather than by caller IP: these sends put mail in other people's boxes, so
+one relative editing their list forty times can only burn their own share, and an organizer paging
+through the console cannot burn anybody's. The charge happens at flush time rather than at the write.
+That is the difference between the two designs, and it is the honest one: a full budget makes the mail
+*wait* (the pending row is left alone for the next tick), while a write that already happened is a write
+that already happened, and nothing about the mail server is allowed to make a participant's page claim
+otherwise.
+
+**Nothing sends at the moment of the write.** Both fields autosave — the wishlist 1.2 s after typing
+stops, the note box on every save — so a mail is *scheduled*: `mail_pending(kind, author_id, subject_id,
+notify_at, notified_at)` holds one row per change, with the debounce (`MAIL_DEBOUNCE_S`, 20 min) opening
+the window and the cooldown (`MAIL_COOLDOWN_S`, 2 h) acting as a floor under it. Two rules in there are
+deliberate. Editing inside an open window rewrites the text but does **not** push `notify_at` back —
+otherwise a relative who saves every nineteen minutes mails the family never, and the debounce would
+starve the feature instead of pacing it. And a send inside the cooldown moves the window to the end of
+the cooldown rather than being dropped, so the news is late instead of lost. A worker thread ticks every
+`MAIL_TICK_S` (45 s); the claim of a due row is a compare-and-set, so the worker, a hand-flush in a test
+and a second process in principle all agree that exactly one of them mails. The waiting lives in the
+database rather than in a `threading.Timer` because the container restarts, and a pending mail a restart
+swallowed is a family that never learns the book is taken.
+
+**The organizer can read both first.** `/api/admin/emails/preview` gained two `state`s, `note` and
+`wishlist`, each with a sample in the event's language, and the console's mail panel has a row for each
+(*Note entre familles*, *Liste modifiée*) with no send button — the participant's *Enregistrer la note*
+and *Enregistrer* are the triggers — just the rule in one line and the preview. The participant is told
+the same thing on their own card: the help line says what they write also arrives by email, and the save
+toast says the others will get it.
+
+**The second mail is the same feature seen from the other end of the pairing.** A note is written *by* a
+giver for the other givers; a wishlist is written *by* a person for the people shopping from them. So the
+audience is the mirror image: a changed list goes to the households currently holding that person — the
+only ones who can use the news, and the only ones already allowed to read the list — and never to the
+owner, whose own edits mailing their own inbox is exactly the noise that trains a family to ignore the
+mails that matter. That is also why a parent who edits their child's list is not mailed about it: the
+owner's row is not among the givers, so the SQL exclusion alone cannot reach it and the owner's *address*
+is dropped from the recipients too. The template is shared with the note mail (`build_update_mail`),
+because the two differ only in whether the quotation is signed *Anonymous* or under its owner's name; the
+list keeps its own line breaks (`white-space:pre-wrap`) and, like the note, is escaped and never
+linkified — a URL typed by the person who wrote it is not a link this app promised to make.
+
+**A mail a family cannot silence is a mail that gets the family to stop reading.** So both mails end with
+a link to `/notifications/<token>` and a one-button page. Three things about that token matter. It is
+**not** the participant token: that string opens a person's list, pick and photos, and a footer link lives
+in a mail that gets forwarded, screenshotted and opened on a phone in a shop — so the mail's token is its
+own, a base64 body plus an HMAC under the draw's `mail_secret`, naming the people at one mailbox, the
+kind of mail, and an expiry (400 days, which outlives the season but not the year). It can change nothing
+except that switch, and forgery or an expired link renders "this link no longer works, nothing was
+changed" rather than applying what the payload claims. And the page only *asks*: the flip happens on a
+`POST` to the same URL, because a mail client's link prefetcher or a security scanner follows GETs and
+must not be able to change a household's settings. The switch is per kind (`note_mail`, `wishlist_mail`)
+and per household — it is a mailbox that receives a mail, so it is a mailbox that stops receiving it — and
+the participant's own page carries the same two checkboxes, because a link in an inbox should not be the
+only place a mistake can be undone.
+
+**39 new tests** (377 total) in `tests/test_update_emails.py`, replacing the 22 that assumed a mail left
+when a note was saved: the two clocks (scheduled not sent, one window for three edits, an edit that does
+not postpone, a cooldown that delays rather than vetoes, an unchanged save that schedules nothing); who is
+mailed and who never is (exactly the other givers, exactly the givers of a changed list, one mail per
+shared mailbox, no mail to the author's own home, no mail to a solo pick); what the mails carry and never
+carry (the content in both parts, *Anonymous*, the reader's own link only, no author name, id, token or
+timestamp, no linkified URL, the same PNG chrome as the other templates); that the send budget is shared
+and billed to the participant rather than to the caller; the opt-out page and its forged and stale links;
+the worker's claim, and the two templates in both languages against a real preview route. The browser
+pass opens both previews, checks the quoted samples arrive in the iframe's `srcdoc`, and holds both rows
+plus the participant's two mail switches at 390 px in FR and EN.

@@ -108,9 +108,10 @@ docker compose start
 - **Safe live edits**: Once a draw is locked, quotas and group rules are frozen, while `event_title`, `budget_note`, `email_language`, and participant email addresses can still be updated. `POST /api/admin/reset` clears pairings if you need to re-draw.
 - **Participant experience**: Private `/?t=<uuid>` links, gift-box reveal animation (respects `prefers-reduced-motion`), autosaving wishlists, and anonymous co-giver notes when `co_givers > 1` (hidden from both the recipient and the admin).
 - **Email delivery (Resend)**: Optional. Bundles participants sharing an email address into one household message, supports empty-wishlist reminder emails, and previews templates before sending.
+- **Automatic mails (two of them)**: when a giver writes or edits a coordination note for a person several households drew, the *other* givers get one email each with the note quoted in it; when somebody changes a wishlist, the households shopping from it get one email each with the list quoted in it. Both wait out a debounce window first (the fields autosave), both obey a cooldown, and neither is ever mailed to the household that did the writing or to the person the mail is about. A note mail never carries an author name or a timestamp; a list mail never turns a typed URL into a link. Every one of them carries a signed link that switches that mail off for that mailbox, and the participant's own page carries the same two switches to turn them back on.
 - **Wishlists you can read**: 2 000 characters, line breaks and bullets kept, and any URL or e-mail address in them becomes a link (escaped first, `rel="nofollow noopener"`). Up to 10 photos per person — click to add, click to remove — stored on the server and opened only by the givers who drew that person.
 - **See what a relative sees**: every roster row can open that person's own page in a new tab — their ideas, their photos, what they were told to buy. The console itself still shows no pairing and no picture; the row already carries the link and the copy button, so this is the shortcut, not a new permission.
-- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**275 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
+- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**286 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
 
 ---
 
@@ -128,6 +129,9 @@ docker compose start
 | `RESEND_FROM` | unset | Verified sender address (e.g. `Santa <santa@example.com>`). |
 | `LOGIN_RATE_LIMIT` / `LOGIN_LOCKOUT_THRESHOLD` / `LOGIN_LOCKOUT_SECONDS` | `10` / `5` / `300` | Admin login rate limiting and lockout. |
 | `DRAW_RATE_LIMIT` / `API_RATE_LIMIT` / `EMAIL_RATE_LIMIT` | `120` / `300` / `60` | Per-minute IP/organizer rate limits. |
+| `MAIL_DEBOUNCE_S` | `1200` | How long an automatic mail waits after the note or list is saved. The fields autosave, so without this window one thought becomes three emails. A later edit changes the text without pushing the window back. |
+| `MAIL_COOLDOWN_S` | `7200` | Minimum spacing between two automatic mails about the same person's note or list. It delays the next mail; it never cancels it. |
+| `MAIL_TICK_S` | `45` | How often the server looks for mails that are due. Mails are stored in the database, so a restart loses none. |
 
 See [`.env.example`](.env.example) for the full list of tuning variables.
 
@@ -139,6 +143,7 @@ See [`.env.example`](.env.example) for the full list of tuning variables.
 - No admin endpoint ever returns pairings or co-giver notes.
 - Wishlist photos are stored as blobs in `data/exchange.db` and served by `GET /api/draw/<token>/images/<id>`, which re-checkes the pairing on every request; the organizer's console sees a count and has no route to the bytes. Format is decided by magic bytes (PNG/JPEG/GIF/WebP), the answer carries `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, and pixel ceilings reject decompression bombs.
 - The size of an upload is bounded **while it arrives**, not afterwards: the photo route streams its own body and stops at `MAX_IMAGE_BODY_BYTES`, and the refusal closes the connection instead of waiting for the rest of a body it has already rejected. A 40 MB chunked POST to that route therefore costs the ceiling rather than 40 MB — measured at 13 MB of extra resident memory, against 41 MB when the body was buffered — and the memory comes back after the request instead of staying.
+- The link at the bottom of an automatic mail is **not** a participant token. It is its own credential: a base64 body plus an HMAC-SHA256 signature under the draw's own `mail_secret`, naming the people at one mailbox, the kind of mail, and an expiry (400 days). It can flip that one switch and read nothing else, and a wrong signature, another draw's secret or an expired date renders a page that says so and changes nothing. The page only asks — the change is a `POST` to the same URL — so a mail client's link prefetcher or a security scanner cannot flip a household's setting by following it.
 - API logs redact UUID tokens (`<token>`) and omit page routes; `/docs`, `/redoc`, and `/openapi.json` are disabled.
 - Rate limits live in process memory and reset on restart; data at rest in `data/exchange.db` is unencrypted.
 
