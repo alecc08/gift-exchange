@@ -950,6 +950,29 @@
                             ? t('roster.mailboxes', { people: noIdeasCount, mailboxes: reminderMailboxes })
                             : t('roster.remind_noaddress', { n: noIdeasCount })"></span>
             </div>
+            <!-- The two mails this app sends by itself: a coordination note between the households
+                 that drew the same person, and a gift list that just changed. There is no button to
+                 press here — the relative's "Enregistrer la note" and "Enregistrer" are the triggers —
+                 so these rows explain the rule and let the organizer read each mail before a relative
+                 does. Both carry a link that switches that mail off for one mailbox, which is the
+                 other half of the deal. -->
+            <div class="flex flex-wrap items-center gap-3 mt-3 pt-3 border-t border-pine-500/10">
+              <button @click="previewEmail(1, 'note')" :disabled="busy"
+                      class="btn btn-quiet px-5 py-2.5 text-sm">
+                <svg class="w-4 h-4"><use href="#i-mail"/></svg>
+                <span x-text="t('roster.note_mail')"></span>
+              </button>
+              <span class="text-xs text-pine-600/75" x-text="t('roster.note_mail_help')"></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3 mt-3 pt-3 border-t border-pine-500/10">
+              <button @click="previewEmail(1, 'wishlist')" :disabled="busy"
+                      class="btn btn-quiet px-5 py-2.5 text-sm">
+                <svg class="w-4 h-4"><use href="#i-mail"/></svg>
+                <span x-text="t('roster.wishlist_mail')"></span>
+              </button>
+              <span class="text-xs text-pine-600/75" x-text="t('roster.wishlist_mail_help')"></span>
+              <span class="text-xs text-pine-600/75" x-text="t('roster.mail_optout')"></span>
+            </div>
             <p x-show="!emailEnabled" x-cloak class="text-xs text-gold-600 mt-2" x-text="t('rules.email_off')"></p>
           </div>
 
@@ -1413,6 +1436,35 @@
                 </div>
               </template>
             </div>
+
+            <!-- The two mails this app sends by itself, on the page of the person who might not want
+                 them. Both mails carry a link that switches them off, because a household standing in
+                 a store should not have to find this page to be left alone — and this block is where
+                 the same switches get turned back on. Both start on: a family that never heard of the
+                 feature should still be told what the other households are buying. -->
+            <div class="mt-4 pt-4 border-t border-pine-500/10">
+              <div class="flex items-center gap-2">
+                <p class="label" x-text="t('p.mail_title')"></p>
+                <span x-show="mailSaving" x-cloak class="chip bg-black/5 text-pine-600/60"
+                      x-text="t('p.mail_saving')"></span>
+              </div>
+              <p class="text-xs text-pine-600/75 mt-1" x-text="t('p.mail_help')"></p>
+              <div class="mt-3 space-y-2.5">
+                <label class="flex items-start gap-2.5 text-sm text-pine-800 cursor-pointer">
+                  <input type="checkbox" class="mt-0.5 w-4 h-4 accent-pine-700 shrink-0"
+                         :checked="mailPrefs.note" @change="toggleMail('note', $event.target.checked)"
+                         :disabled="busy || mailSaving">
+                  <span x-text="t('p.mail_note')"></span>
+                </label>
+                <label class="flex items-start gap-2.5 text-sm text-pine-800 cursor-pointer">
+                  <input type="checkbox" class="mt-0.5 w-4 h-4 accent-pine-700 shrink-0"
+                         :checked="mailPrefs.wishlist"
+                         @change="toggleMail('wishlist', $event.target.checked)"
+                         :disabled="busy || mailSaving">
+                  <span x-text="t('p.mail_wishlist')"></span>
+                </label>
+              </div>
+            </div>
           </section>
     <!-- One full-size view for every photo on this page, whoever wrote it. It closes on a tap on the
          backdrop, on the close button, and on Escape — `closeShot` is wired to the document keydown in
@@ -1603,6 +1655,11 @@ const I18N = {
     'roster.remind_confirm': '{people} personne(s) n’ont rien écrit pour elles-mêmes : ça fait {mailboxes} courriel(s). Personne ne reçoit le lien d’une autre.',
     'roster.remind_done': 'Rappel envoyé à {people} personne(s), en {messages} courriel(s).',
     'roster.remind_noaddress': '{n} personne(s) sans idées et sans adresse',
+    'roster.note_mail': 'Note entre familles',
+    'roster.note_mail_help': 'Partie toute seule vers les autres familles qui gâtent la même personne, avec la note écrite dans le courriel.',
+    'roster.wishlist_mail': 'Liste modifiée',
+    'roster.wishlist_mail_help': 'Partie toute seule vers les familles qui gâtent cette personne, avec la liste écrite dans le courriel.',
+    'roster.mail_optout': 'Les deux courriels portent un lien pour les éteindre ; une famille peut aussi les rouvrir depuis sa page.',
     'roster.remind_none': 'Tout le monde a déjà écrit ses idées.',
     'rules.preview_many': 'Aperçu à plusieurs liens',
     'roster.bulk_failed': 'Pas envoyé à : {names}',
@@ -1663,7 +1720,7 @@ const I18N = {
     // children means every child gets shopped for twice. These are the strings for the note they
     // leave for each other. Plain words, and the anonymity stated where it is used.
     'plan.title': 'Ce que les autres prévoient',
-    'plan.help': 'Vous êtes {n} à gâter cette personne. Ce que tu écris ici paraît chez les autres, sans leur dire qui l’a écrit.',
+    'plan.help': 'Vous êtes {n} à gâter cette personne. Ce que tu écris ici paraît chez les autres et leur arrive aussi par courriel, sans leur dire qui l’a écrit.',
     'plan.write': 'Dire ce que je prends',
     'plan.anonymous': 'Anonyme',
     'plan.yours': 'Ta note',
@@ -1672,7 +1729,7 @@ const I18N = {
     'plan.save': 'Enregistrer la note',
     'plan.clear': 'Effacer ma note',
     'plan.cancel': 'Annuler',
-    'plan.saved': 'Ta note est partie : les autres la verront.',
+    'plan.saved': 'Ta note est partie : les autres la verront et la recevront par courriel.',
     'plan.cleared': 'Ta note est effacée.',
     'plan.failed': 'Ta note n’a pas été enregistrée.',
     'plan.tooEarly': 'Le tirage n’est pas encore fait : rien à se passer le mot.',
@@ -1702,6 +1759,15 @@ const I18N = {
     'p.openPhoto': 'Ouvrir en grand',
     'p.photoClose': 'Fermer la photo',
     'p.photoOf': 'Photo de {name}',
+    /* The two automatic mails, on the person's own page. Phrased as what lands in their inbox,
+       because that is the decision being made: the same two switches are at the bottom of the mails
+       themselves, and this is the only place to put them back on. */
+    'p.mail_title': 'Courriels automatiques',
+    'p.mail_saving': 'Enregistrement…',
+    'p.mail_help': 'Les deux partent tout seuls, et jamais vers la famille qui a écrit. Chaque courriel porte aussi un lien pour l’éteindre ; c’est ici qu’on le rallume.',
+    'p.mail_note': 'Me prévenir quand une autre famille écrit une note pour la personne que je gâte',
+    'p.mail_wishlist': 'Me prévenir quand la liste d’idées d’une personne que je gâte change',
+    'p.mail_saved': 'Réglage des courriels enregistré',
     'p.photoCaption': 'L’idée de {name}, en photo',
     'p.photoMine': 'Ton propre lien',
     'p.myPhotoAlt': 'Une de mes photos d’idée cadeau',
@@ -1899,6 +1965,11 @@ const I18N = {
     'roster.remind_confirm': '{people} person(s) have written nothing about themselves: that is {mailboxes} email(s). Nobody receives somebody else’s link.',
     'roster.remind_done': 'Reminder sent to {people} person(s), in {messages} email(s).',
     'roster.remind_noaddress': '{n} person(s) with no ideas and no address',
+    'roster.note_mail': 'Note between givers',
+    'roster.note_mail_help': 'Sent on its own to the other households shopping for the same person, with the note written inside the email.',
+    'roster.wishlist_mail': 'Changed wishlist',
+    'roster.wishlist_mail_help': 'Sent on its own to the households shopping for that person, with the list written inside the email.',
+    'roster.mail_optout': 'Both emails carry a link that switches them off for one mailbox; a family can also turn them back on from their own page.',
     'roster.remind_none': 'Everyone has already written their ideas.',
     'rules.preview_many': 'Multi-link preview',
     'roster.bulk_failed': 'Not sent to: {names}',
@@ -1956,7 +2027,7 @@ const I18N = {
     'p.revealNone': 'Open my link',
     'p.privateNote': 'Private link: don’t share it.',
     'plan.title': 'What the other givers plan',
-    'plan.help': '{n} of you are shopping for this person. What you write here shows up for the others, without telling them who wrote it.',
+    'plan.help': '{n} of you are shopping for this person. What you write here shows up for the others and reaches their email too, without telling them who wrote it.',
     'plan.write': 'Say what I’m getting',
     'plan.anonymous': 'Anonymous',
     'plan.yours': 'Your note',
@@ -1965,7 +2036,7 @@ const I18N = {
     'plan.save': 'Save the note',
     'plan.clear': 'Clear my note',
     'plan.cancel': 'Cancel',
-    'plan.saved': 'Your note is on its way: the others will see it.',
+    'plan.saved': 'Your note is on its way: the others will see it and get it by email.',
     'plan.cleared': 'Your note is cleared.',
     'plan.failed': 'The note was not saved.',
     'plan.tooEarly': 'The draw has not happened yet: nothing to coordinate.',
@@ -1992,6 +2063,12 @@ const I18N = {
     'p.photoRemove': 'Remove this photo',
     'p.openPhoto': 'Open full size',
     'p.photoClose': 'Close photo',
+    'p.mail_title': 'Automatic emails',
+    'p.mail_saving': 'Saving…',
+    'p.mail_help': 'Both go out on their own, and never to the household that did the writing. Each email carries a link to switch itself off too; this is where you switch it back on.',
+    'p.mail_note': 'Tell me when another household writes a note about the person I’m shopping for',
+    'p.mail_wishlist': 'Tell me when the wishlist of someone I’m shopping for changes',
+    'p.mail_saved': 'Email settings saved',
     'p.photoOf': 'Photo from {name}',
     'p.photoCaption': '{name}’s idea, photographed',
     'p.photoMine': 'Your own link',
@@ -2084,6 +2161,12 @@ function giftExchange() {
        which would make a thumbnail come back or vanish on its own. */
     shots: [], uploading: 0, removingPhoto: false, photoErrors: [], viewer: null,
     copiedList: false, poll: null,
+    /* The two automatic mails, as this person's own switches (`mailSaving` keeps a poll from
+       repainting a checkbox the person just clicked, the same courtesy the wishlist and the photos
+       get). The server holds them per person, and the mails themselves carry a link to the same two
+       switches — a footer link is the only way to stop a mail, so the page has to be the way to start
+       one again. */
+    mailPrefs: { note: true, wishlist: true }, mailSaving: false,
     burst: [],
     /* The coordination notes, keyed by the pick's position on this page: `plans[i]` is the draft in
        the box for pick i, and `planBoxes[i]` says whether that box is showing. Keyed by position
@@ -2810,6 +2893,11 @@ function giftExchange() {
       const wasPending = this.data.status === 'PENDING';
       this.data = response.body;
       this.participant = response.body.participant;
+      /* The two automatic mails. The server's answer is the truth — it is also what the links at the
+         bottom of those mails change — except while a click of ours is in flight, which is the same
+         courtesy the wishlist and the photos get from a poll. */
+      if (!this.mailSaving && response.body.participant.mail)
+        this.mailPrefs = response.body.participant.mail;
       /* Never overwrite what somebody is typing. This is a re-read like any other, and a relative who
          has been writing their ideas for half a minute would otherwise watch the box jump back to
          what the server holds. The autosave (1.2 s after typing stops) is what makes the saved value
@@ -2911,6 +2999,25 @@ function giftExchange() {
       if (!response.ok) { this.toast(this.errorText(response, 'err.unknown'), 'error'); return; }
       this.savedWishlist = this.wishlistDraft;
       this.savedAt = new Date().toISOString();
+    },
+    /* The two automatic mails, written as a pair because that is how they are decided: one PUT, one
+       answer, and the checkbox that failed goes back to what the server says rather than lying about
+       a switch nobody flipped. */
+    async toggleMail(kind, value) {
+      const previous = this.mailPrefs;
+      const next = { ...previous, [kind]: value };
+      this.mailPrefs = next;
+      this.mailSaving = true;
+      const response = await this.api(`/api/draw/${encodeURIComponent(this.token)}/mail`,
+        { method: 'PUT', body: JSON.stringify(next) });
+      this.mailSaving = false;
+      if (!response.ok) {
+        this.mailPrefs = previous;
+        this.toast(this.errorText(response, 'err.unknown'), 'error');
+        return;
+      }
+      this.mailPrefs = response.body.mail || next;
+      this.toast(this.t('p.mail_saved'), 'info');
     },
 
     /* ---------- the wishlist, as a relative actually writes it ----------

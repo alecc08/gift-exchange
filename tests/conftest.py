@@ -25,6 +25,12 @@ os.environ.pop("RESEND_FROM", None)
 os.environ["EMAIL_SEND_INTERVAL_MS"] = "0"
 os.environ["EMAIL_SAME_ADDRESS_GAP_S"] = "0"
 os.environ["EMAIL_RETRY_AFTER_S"] = "0"
+# The automatic mails wait, and the suite is not willing to wait with them: no debounce, no cooldown,
+# and a worker that ticks once an hour so nothing is ever mailed behind a test's back. A test that
+# wants a notification calls `main.flush_due_update_mails` itself and reads the result.
+os.environ["MAIL_DEBOUNCE_S"] = "0"
+os.environ["MAIL_COOLDOWN_S"] = "0"
+os.environ["MAIL_TICK_S"] = "3600"
 
 import main  # noqa: E402
 
@@ -46,8 +52,11 @@ def client(tmp_path, monkeypatch):
     main.LIMITER.reset("api", "testclient")
     main.LIMITER.reset("draw", "testclient")
     # Sends have their own budget, and several tests here shrink it on purpose; a leftover count from
-    # the previous test would make one of them answer 429 for the wrong reason.
+    # the previous test would make one of them answer 429 for the wrong reason. Note mails are billed to
+    # the participant who wrote them, and participant ids repeat from test to test.
     main.LIMITER.reset("email", "testclient")
+    main.LIMITER.reset_prefix("email", "note:")
+    main.LIMITER.reset_prefix("email", "wishlist:")
     main.init_db()
     with TestClient(main.app) as test_client:
         yield test_client
