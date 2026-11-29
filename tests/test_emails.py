@@ -971,7 +971,9 @@ def test_the_link_shape_the_mail_carries_is_the_shape_the_spa_reads():
         "https://tirage-noel.alserv.org/?t=abc"
     # the SPA reads its token from the query string, so the two cannot drift apart silently
     assert "params.get('t')" in main.INDEX_HTML
-    assert "${window.location.origin}/?t=${person.token}" in main.INDEX_HTML
+    # The one builder the console uses. It encodes the token on the way into the URL — a uuid4 is
+    # unchanged by that, so the shape the mail carries and the shape the page reads stay the same.
+    assert "${window.location.origin}/?t=${encodeURIComponent(person.token)}" in main.INDEX_HTML
 
 
 def test_the_send_throttle_forgets_addresses_that_can_no_longer_be_spaced(monkeypatch):

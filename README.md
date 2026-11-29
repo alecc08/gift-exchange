@@ -93,6 +93,10 @@ docker compose start
     <td width="50%"><img src="docs/screenshots/31-photos-full.jpg" alt="Photo widget at the ten photo limit with the add button disabled"><br><b>The limit, explained</b> — the tenth photo closes the button and says why, instead of failing on the eleventh.</td>
     <td width="50%"><img src="docs/screenshots/35-photos-phone.jpg" alt="Phone screen showing the photo strip and the counter at nine of ten"><br><b>On a phone</b> — the strip wraps to three across at 390 px, counter and limits read from the server.</td>
   </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/36b-console-open-link.jpg" alt="Organizer roster with the icon that opens a participant's own page"><br><b>See what they see</b> — every roster row can open that person's link in a new tab: their ideas, their photos, what they were told to buy.</td>
+    <td width="50%"><img src="docs/screenshots/36-console-opened-their-page.jpg" alt="A participant's own page opened from the console, with their wishlist and their photo album"><br><b>The other end of that link</b> — the same person's screen: their list, their album, the widget that filled it.</td>
+  </tr>
 </table>
 
 ---
@@ -105,7 +109,8 @@ docker compose start
 - **Participant experience**: Private `/?t=<uuid>` links, gift-box reveal animation (respects `prefers-reduced-motion`), autosaving wishlists, and anonymous co-giver notes when `co_givers > 1` (hidden from both the recipient and the admin).
 - **Email delivery (Resend)**: Optional. Bundles participants sharing an email address into one household message, supports empty-wishlist reminder emails, and previews templates before sending.
 - **Wishlists you can read**: 2 000 characters, line breaks and bullets kept, and any URL or e-mail address in them becomes a link (escaped first, `rel="nofollow noopener"`). Up to 10 photos per person — click to add, click to remove — stored on the server and opened only by the givers who drew that person.
-- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**272 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
+- **See what a relative sees**: every roster row can open that person's own page in a new tab — their ideas, their photos, what they were told to buy. The console itself still shows no pairing and no picture; the row already carries the link and the copy button, so this is the shortcut, not a new permission.
+- **Bilingual (FR-CA / EN-CA)**: Complete UI parity (**275 keys each**, tested in `tests/test_i18n.py`) plus a separate `email_language` setting per draw.
 
 ---
 
@@ -133,6 +138,7 @@ See [`.env.example`](.env.example) for the full list of tuning variables.
 - Terminate TLS at a reverse proxy (Caddy/Traefik/nginx) with `TRUST_PROXY=1`; participant URLs contain bearer-equivalent UUIDv4 tokens.
 - No admin endpoint ever returns pairings or co-giver notes.
 - Wishlist photos are stored as blobs in `data/exchange.db` and served by `GET /api/draw/<token>/images/<id>`, which re-checkes the pairing on every request; the organizer's console sees a count and has no route to the bytes. Format is decided by magic bytes (PNG/JPEG/GIF/WebP), the answer carries `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, and pixel ceilings reject decompression bombs.
+- The size of an upload is bounded **while it arrives**, not afterwards: the photo route streams its own body and stops at `MAX_IMAGE_BODY_BYTES`, and the refusal closes the connection instead of waiting for the rest of a body it has already rejected. A 40 MB chunked POST to that route therefore costs the ceiling rather than 40 MB — measured at 13 MB of extra resident memory, against 41 MB when the body was buffered — and the memory comes back after the request instead of staying.
 - API logs redact UUID tokens (`<token>`) and omit page routes; `/docs`, `/redoc`, and `/openapi.json` are disabled.
 - Rate limits live in process memory and reset on restart; data at rest in `data/exchange.db` is unencrypted.
 

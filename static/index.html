@@ -306,6 +306,10 @@
       <path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/>
       <path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/>
     </symbol>
+    <symbol id="i-external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 6h-6a2 2 0 0 0 -2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-6"/>
+      <path d="M11 13l9 -9"/><path d="M13 4h7v7"/>
+    </symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M20 11a8 8 0 0 1 -14.287 5.181l-1.713 -1.181"/>
       <path d="M4 13a8 8 0 0 1 14.287 -5.181l1.713 1.181"/>
@@ -847,6 +851,16 @@
                         <svg class="w-3 h-3"><use href="#i-link"/></svg>
                         <span x-text="copiedId === p.id ? t('roster.copied') : t('roster.copy')"></span>
                       </button>
+                      <!-- The same link, one click further. This console has always held every token
+                           and could always paste one into a browser: the anchor adds the shortcut, not
+                           the power. Worth naming out loud, because the page it opens shows that
+                           person their own picks — pairing-blindness is a property of the API and of
+                           this console, never of a link the organizer already owns. -->
+                      <a x-show="p.token" x-cloak :href="participantUrl(p)" target="_blank" rel="noopener"
+                         class="btn btn-quiet px-2.5 py-1.5 text-xs ml-2" :title="t('roster.openHelp')"
+                         :aria-label="t('roster.open')">
+                        <svg class="w-3.5 h-3.5"><use href="#i-external"/></svg>
+                      </a>
                       <button @click="sendEmail(p)" :disabled="busy || !p.email" class="btn btn-quiet px-3 py-1.5 text-xs ml-2"
                               :title="p.email ? sendHelpFor(p) : t('roster.sendNeedsEmail')">
                         <svg class="w-3 h-3"><use href="#i-mail"/></svg>
@@ -1323,7 +1337,7 @@
               <h3 class="font-display text-lg text-pine-800" x-text="t('p.myWishlist')"></h3>
             </div>
             <p class="text-xs text-pine-600/75 mt-1" x-text="t('p.myWishlistHelp')"></p>
-            <textarea class="field mt-3" rows="3" x-model="wishlistDraft" @input="queueWishlistSave()"
+            <textarea class="field mt-3" rows="3" id="my-wishlist" x-model="wishlistDraft" @input="queueWishlistSave()"
                       @keydown.meta.enter.prevent="saveWishlist()" @keydown.ctrl.enter.prevent="saveWishlist()"
                       :placeholder="t('p.wishlistPlaceholder')" :maxlength="limits.wishlist"></textarea>
             <div class="flex flex-wrap items-center gap-3 mt-3">
@@ -1600,6 +1614,8 @@ const I18N = {
     'roster.unopened': 'Pas encore ouvert',
     'roster.copy': 'Copier le lien',
     'roster.copied': 'Copié !',
+    'roster.open': 'Voir sa page',
+    'roster.openHelp': 'Ouvre son lien exactement comme elle le voit — ses idées, et ce qu’elle doit offrir.',
     'roster.delete': 'Enlever',
     'roster.confirmDelete': 'On enlève {name} de la liste ?',
     'roster.noGiftsNote': 'ne pige pas de cadeau',
@@ -1696,6 +1712,7 @@ const I18N = {
     'p.photoPixels': 'Photo trop grande : renvoie-la plus petite.',
     'p.photoTooMany': 'Encore {n} photo : la limite est déjà atteinte.',
     'p.photoFailed': 'La photo n’a pas été ajoutée.',
+    'p.photoInterrupted': 'L’envoi a été coupé — vérifie la connexion et réessaie.',
     'p.photoGone': 'Cette photo est déjà partie.',
     'roster.photos': '{n} photo(s)',
     'roster.photosHelp': 'Le nombre de photos jointes à ses idées. Les images elles-mêmes ne s’ouvrent pas ici.',
@@ -1893,6 +1910,8 @@ const I18N = {
     'roster.unopened': 'Unopened',
     'roster.copy': 'Copy link',
     'roster.copied': 'Copied!',
+    'roster.open': 'View their page',
+    'roster.openHelp': 'Opens their link exactly as they see it — their ideas, and what they are giving.',
     'roster.delete': 'Remove',
     'roster.confirmDelete': 'Remove {name} from the roster?',
     'roster.noGiftsNote': 'draws no gifts',
@@ -1984,6 +2003,7 @@ const I18N = {
     'p.photoPixels': 'That photo is too large: send a smaller one.',
     'p.photoTooMany': '{n} more photo: the limit is already reached.',
     'p.photoFailed': 'The photo was not added.',
+    'p.photoInterrupted': 'The upload was cut off — check the connection and try again.',
     'p.photoGone': 'That photo is already gone.',
     'roster.photos': '{n} photo(s)',
     'roster.photosHelp': 'How many photos they attached to their ideas. The pictures themselves do not open here.',
@@ -2059,9 +2079,10 @@ function giftExchange() {
     participant: null, data: { status: '', assignments: [] }, pError: false,
     revealed: false, burstOn: false, wishlistDraft: '', savedWishlist: '', savedAt: null,
     /* The person's own photos, as the server last listed them, plus the state of the upload widget.
-       `uploading` counts files in flight so a poll cannot repaint the strip mid-upload and make a
-       thumbnail the relative is waiting for disappear. */
-    shots: [], uploading: 0, photoErrors: [], viewer: null,
+       `uploading` counts files in flight and `removingPhoto` the deletion in flight: both keep a poll
+       from repainting the strip with an answer that started before the change and landed after it,
+       which would make a thumbnail come back or vanish on its own. */
+    shots: [], uploading: 0, removingPhoto: false, photoErrors: [], viewer: null,
     copiedList: false, poll: null,
     burst: [],
     /* The coordination notes, keyed by the pick's position on this page: `plans[i]` is the draft in
@@ -2390,6 +2411,9 @@ function giftExchange() {
       if (detail.includes('image is too large')) return this.t('p.photoSize', { size: this.photoSizeMb });
       if (detail.includes('not a supported image')) return this.t('p.photoType');
       if (detail.includes('Image not found')) return this.t('p.photoGone');
+      // The upload died on the way in — bad WiFi, a tab closed mid-send. Named before the generic
+      // failures below, because "the photo was not added" would send a relative off blaming the photo.
+      if (detail.includes('upload was interrupted')) return this.t('p.photoInterrupted');
       // The wire limit, shared by every route: the photo upload is the only place a family is likely
       // to hit it, and the sentence there is the same one the generic 413 below already answers.
       if (detail.includes('Request body too large')) return this.t('err.tooLarge');
@@ -2623,7 +2647,10 @@ function giftExchange() {
        console, the mail template (`participant_link()` in main.py) and whatever the family was
        already mailed. One shape, `/?t=<uuid>`, and the token is a credential. */
     participantUrl(person) {
-      return `${window.location.origin}/?t=${person.token}`;
+      // Encoded because it goes into an `href` as well as onto a clipboard. A uuid4 is unchanged by
+      // this, so nothing the family was mailed moves — it is the habit that matters: a token is a
+      // credential, and the one place it becomes part of a URL should say so.
+      return `${window.location.origin}/?t=${encodeURIComponent(person.token)}`;
     },
     /* A "copied" flag that turns itself back off. Three controls need it, and the third copy of
        the clearTimeout/setTimeout pair is how a timer leaks into a button the user already left. */
@@ -2793,9 +2820,9 @@ function giftExchange() {
         this.savedWishlist = fresh;
       }
       /* The photos, same courtesy as the text: never replace what the person is in the middle of
-         uploading, but otherwise the server's list is the truth, and the 25 s poll is what shows a
-         photo that was added from another device. */
-      if (!this.uploading) this.shots = response.body.participant.images || [];
+         uploading or removing, but otherwise the server's list is the truth, and the 25 s poll is what
+         shows a photo that was added from another device. */
+      if (!this.uploading && !this.removingPhoto) this.shots = response.body.participant.images || [];
       if (response.body.event_title) document.title = response.body.event_title;
       if (wasPending && response.body.status === 'READY') this.toast(this.t('p.readyTease'), 'info');
       this.schedulePoll();
@@ -3031,29 +3058,30 @@ function giftExchange() {
       if (!files.length) return;
       const room = (this.limits.max_images || 10) - this.shots.length;
       if (room <= 0) { this.toast(this.t('p.photoFull', { max: this.limits.max_images }), 'warn'); return; }
-      if (files.length > room) this.photoErrors = [this.t('p.photoTooMany', { n: room })];
+      /* Set once, before the loop: `uploadPhoto` must not clear it, or the reason "you picked more than
+         fits" is erased by the first upload and only survives when every upload also fails. */
+      this.photoErrors = files.length > room ? [this.t('p.photoTooMany', { n: room })] : [];
       for (const file of files.slice(0, room)) await this.uploadPhoto(file);
     },
 
     async uploadPhoto(file) {
-      this.photoErrors = [];
-      /* Read once, use twice: the same base64 string answers "how big is this" in the browser and is
-         the body of the upload. A `blob:` object URL would be cheaper to decode, and the page's CSP
-         does not allow blob: images — on purpose, because every image this page shows either comes from
-         its own server or is being previewed from a file in the relative's hand, which is `data:`. */
+      /* The cheap refusals come first, from the File alone. Type and size need no bytes at all, and
+         reading a 60 MB file off the phone into a base64 string *before* saying "too heavy" costs
+         several seconds of a frozen tab for an answer that was free. The payload is then read once and
+         reused twice: it answers "how many pixels is this" and it is the body of the upload. A `blob:`
+         object URL would be cheaper to decode, and the page's CSP does not allow blob: images — on
+         purpose, because every image this page shows either comes from its own server or is being
+         previewed from a file in the relative's hand, which is `data:`. */
+      const refusal = this.fileReason(file);
+      if (refusal) { this.refusePhoto(refusal); return; }
       const payload = await this.readAsDataUrl(file);
-      const problem = await this.rejectReason(file, payload);
-      if (problem) { this.photoErrors = [problem]; this.toast(problem, 'error'); return; }
+      const pixels = this.pixelReason(await this.readImageSize(payload));
+      if (pixels) { this.refusePhoto(pixels); return; }
       this.uploading += 1;
       const response = await this.api(`/api/draw/${encodeURIComponent(this.token)}/images`,
         { method: 'POST', body: JSON.stringify({ image: payload }) });
       this.uploading -= 1;
-      if (!response.ok) {
-        const reason = this.errorText(response, 'p.photoFailed');
-        this.photoErrors = [reason];
-        this.toast(reason, 'error');
-        return;
-      }
+      if (!response.ok) { this.refusePhoto(this.errorText(response, 'p.photoFailed')); return; }
       // Repainted from the server's answer rather than from the local guess: the server is the one
       // that decided what the set of photos is, and a poll may have brought someone else's change in.
       this.shots = response.body.images || [];
@@ -3061,11 +3089,17 @@ function giftExchange() {
     },
     /* Refused in the browser what the server would refuse anyway. This is courtesy — a relative gets
        the reason about the file in their hand before it travels — and never the check: the server
-       re-decides every one of these from the bytes. */
-    async rejectReason(file, payload) {
+       re-decides every one of these from the bytes. Split in two because the two halves cost different
+       things: `fileReason` reads nothing, `pixelReason` needs the decoded payload, and the free one
+       has to run first. */
+    fileReason(file) {
       if (!(this.limits.image_types || []).includes(file.type)) return this.t('p.photoType');
       if (file.size > (this.limits.max_image_bytes || 0)) return this.t('p.photoSize', { size: this.photoSizeMb });
-      const size = await this.readImageSize(payload);
+      return null;
+    },
+    pixelReason(size) {
+      // No size at all means the browser could not decode it either, which is the same answer as "not
+      // a picture": the server decides from the bytes, and this is only the early, kinder version.
       if (!size) return this.t('p.photoType');
       if (size.width * size.height > (this.limits.max_pixels || 40000000)
           || size.width > (this.limits.max_side || 30000) || size.height > (this.limits.max_side || 30000)) {
@@ -3073,10 +3107,21 @@ function giftExchange() {
       }
       return null;
     },
+    refusePhoto(reason) {
+      // A list, because the markup renders a list: pick four files, refuse two of them, and the
+      // relative should see both reasons instead of only the last one.
+      this.photoErrors = [...this.photoErrors, reason];
+      this.toast(reason, 'error');
+    },
 
     async removeShot(shot) {
       this.photoErrors = [];
+      /* Counted like an upload, for the same reason: the 25 s poll must not repaint the strip from a
+         response that started before this deletion and lands after it, which would put the photo the
+         relative just removed back on screen until the next poll. */
+      this.removingPhoto = true;
       const response = await this.api(this.shotUrl(shot.id), { method: 'DELETE' });
+      this.removingPhoto = false;
       if (!response.ok) {
         const reason = this.errorText(response, 'p.photoGone');
         this.toast(reason, 'error');
