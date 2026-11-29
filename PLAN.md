@@ -591,8 +591,8 @@ python3 tools/build_share_art.py         -> og-image.png 1200x630 547 KB
                                             icon-512.png 512x512, apple-touch-icon.png 180x180
 GET /                                    -> '<meta property="og:image"
                                             content="http://testserver/static/og-image.png">'
-GET / with Host: tirage-noel.alserv.org + X-Forwarded-Proto: https (TRUST_PROXY=1)
-                                         -> content="https://tirage-noel.alserv.org/static/og-image.png"
+GET / with Host: tirage.example.org + X-Forwarded-Proto: https (TRUST_PROXY=1)
+                                         -> content="https://tirage.example.org/static/og-image.png"
 GET / with Host: evil";x="1              -> og:image/og:url absent, og:title present, no "evil"
 GET /?t=<uuid> share block == share block of /       (and the token is not in it)
 GET /static/og-image.png                 -> 200 image/png, IHDR 1200x630, 547 KB < 1 MB
@@ -681,23 +681,23 @@ measurement of the live deployment, not a restatement of the threat table.
 
 ### What the internet can actually reach
 
-`74.57.226.127` probed with TCP connects from `check-host.net` nodes (US/DE/NL and, for 443, 55
+The deployment’s public address, probed with TCP connects from `check-host.net` nodes (US/DE/NL and, for 443, 55
 countries):
 
 | Port | Result | Why |
 |---|---|---|
-| 443 | **open**, answers as `tirage-noel.alserv.org` only | the single OPNsense port forward → traefik `external` (:4443) |
+| 443 | **open**, answers as `tirage.example.org` only | the single port forward in front of it → the proxy’s `external` entrypoint (:4443) |
 | 4443 | closed/filtered | the forward targets the container's :4443 mapping, not the host's |
-| 80, 22, 445, 3000, 8081, 8443, 9898 … | closed/filtered | OPNsense default deny on WAN; nothing else is forwarded |
+| 80, 22, 445, 3000, 8081, 8443, 9898 … | closed/filtered | default-deny at the firewall; nothing else is forwarded |
 
 On the `external` entrypoint exactly **one** router exists (`grep entrypoints=external` over the
-stack: gift-exchange alone), and traefik answers `404 page not found` to any other `Host` — so the
-other ~25 services on this host are not merely unlinked, they are unroutable from outside.
-TLS: Let's Encrypt `CN=*.alserv.org`, valid to 2026-12-31.
+this app alone), and the proxy answers `404 page not found` to any other `Host` — so whatever else
+runs behind it is not merely unlinked from outside, it is unroutable. TLS: a Let's Encrypt
+certificate for the deployment's own domain.
 
 ### The client IP survives the edge (this is what makes the limits real)
 
-A request from off-network appears in the container log as `request ip=136.124.33.3 …` — the
+A request from off-network appears in the container log as `request ip=203.0.113.27 …` — the
 visitor's real address, not the firewall's. So the login limiter (5/min), the lockout, the
 participant-link budget and the shared API budget are all **per visitor**, and a credential spray
 from the internet gets 5 guesses a minute, not 5 per attacker. Traefik overwrites `X-Forwarded-For`
@@ -717,7 +717,7 @@ container log — which on a deployed host means journald, readable by more peop
 shippers) than the directory holding the SQLite file:
 
 ```
-INFO gift-exchange request ip=192.168.1.10 method=GET path=/api/draw/e3a1cdc7-… status=200 ms=3.0
+INFO gift-exchange request ip=203.0.113.7 method=GET path=/api/draw/e3a1cdc7-… status=200 ms=3.0
 ```
 
 Fixed by `redacted_path()`: UUID-shaped path segments become `<token>`, everything else is logged
@@ -733,8 +733,8 @@ the links are only a credential to whoever can already read the host's logs.
 
 ### What is still true about the risk, in plain terms
 
-* Cloudflare is DNS-only on this record: no WAF, no bot filtering, no DDoS scrubbing. The house IP
-  is the thing that answers. Accepted trade for one family event.
+* DNS is name-resolution-only for this record: no WAF, no bot filtering, no DDoS scrubbing. The
+  deployment's own public address is the thing that answers. Accepted trade for one family event.
 * Anyone holding a link *is* that participant — no second factor. 122-bit UUIDv4 tokens, unknown
   tokens are an indistinguishable `404`, and the link endpoint has its own per-IP budget.
 * The database is not encrypted at rest, and the organizer console is one password deep — which is
@@ -749,7 +749,7 @@ the links are only a credential to whoever can already read the host's logs.
 link, themed like the site. Token lives in `.env` only. Ship as an unmerged PR.
 
 **Decisions (organizer's answers + measured fallout).**
-- From: `Tirage de Noël <tirage-noel@alserv.org>`, whole string in `RESEND_FROM`.
+- From: `Tirage de Noël <tirage@example.org>`, whole string in `RESEND_FROM`.
 - One language per event (`config.email_language`, fr/en), not per participant.
 - Explicit send buttons **plus** an opt-in `auto_email_on_draw` checkbox, default off.
 - Free-text emails: no format rejection at save time; the send-time `EMAIL_RE` is the authority.
@@ -762,14 +762,14 @@ link, themed like the site. Token lives in `.env` only. Ship as an unmerged PR.
 - Cloudflare in front of `api.resend.com` answers `403 / error code: 1010` to Python's default
   `Python-urllib` agent; a real `User-Agent` is mandatory (comment in `send_email`).
 - The production key is a restricted **send-only** key: `GET /domains` → `401 restricted_api_key`.
-  Domain state can only be learned by sending. Stored in `/opt/.env` on LXC 101 (600), never in git.
+  Domain state can only be learned by sending. Kept in a root-only env file on the host (600), never in git.
 - Inline `<svg>` is stripped by Gmail; the themed art is `<img>`-referenced from `/static` (flake,
   gift strip). CID attachments work too through Resend (`content_id`) — used for the first probe.
 
 **Deliverability, end to end.** First probe (pre-DMARC, plain template) → Gmail **spam**. Root
-cause measured: no DMARC on `alserv.org` at all. Added via the Cloudflare token:
-`_dmarc.alserv.org → v=DMARC1; p=none; sp=none` (relaxed alignment — Resend's MAIL FROM is the
-`send.alserv.org` subdomain, so strict `aspf` would have broken alignment). Second probe, same
+cause measured: no DMARC on the sending domain at all. Added at the DNS provider:
+`_dmarc.<domain> → v=DMARC1; p=none; sp=none` (relaxed alignment — Resend's MAIL FROM is a
+subdomain of the sending domain, so strict `aspf` would have broken alignment). Second probe, same
 themed template, fresh Gmail account, DMARC live → **inbox**, confirmed by the organizer. Gmail
 does not cache verdicts, but per-account spam-click feedback persists: the first account needs a
 "Report not spam" + contact add.
@@ -792,7 +792,7 @@ provider 429 gets exactly one retry after `EMAIL_RETRY_AFTER_S` (3 s). Measured 
 
 ### Link shape and subject (hotfix after the first real send, 2026-11-13)
 
-The first batch of link emails on prod carried `https://tirage-noel.alserv.org/draw/<uuid>` — the
+The first batch of link emails on prod carried `https://tirage.example.org/draw/<uuid>` — the
 API's path shape, not the SPA's. `/draw/<uuid>` is not a route (the token endpoints live under
 `/api/draw/…`), so twelve people got FastAPI's `{"detail":"Not Found"}`. Nothing in the suite had
 ever *followed* a link out of a mail: the test asserted the link's text, and the text was wrong.
@@ -976,7 +976,7 @@ is about the art format.
 | --- | --- |
 | The three URLs in the first mail | `http://127.0.0.1:8000/static/…` — **wrong host**, because that send was scripted from inside the container and the app built its links from the request's `Host` header |
 | Whether Gmail could fetch those | no. A loopback address is unreachable from Google's proxies, so the art was blank *and* every link in the mail was dead for the family |
-| Re-sent through `https://tirage-noel.alserv.org` | art renders, links resolve |
+| Re-sent through `https://tirage.example.org` | art renders, links resolve |
 | And the format? | Gmail serves every image through its own proxy, and that proxy **does not serve SVG** — documented by Google (no plans to support it) and by cani.email ("partially supported, non-Google only"). The SVG art would have failed too, on any host |
 
 The README had claimed the proxy renders SVG — an assumption that was never tested. Both fixes went
@@ -1507,7 +1507,7 @@ and both are pinned by tests because neither is visible from a status code:
 process returns toward its resting size. A real 7.4 MB photo posted chunked: accepted, peak about +65 MB
 of transient copies (wire bytes, parsed string, decoded bytes, the SQLite bind), and **RSS comes back** —
 48 MB after, against 105 MB and never returning when the middleware buffered it. Six such uploads at
-once: 283 MB peak. That last number is the one that sizes the container (512 MB on the homelab), and it
+once: 283 MB peak. That last number is the one that sizes the container (the container is capped at 512 MB), and it
 is written down where the limit is set rather than discovered during the event.
 
 **The body shape stopped being Pydantic's, so the checks became ours.** Dropping the request model means

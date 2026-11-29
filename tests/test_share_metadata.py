@@ -37,12 +37,12 @@ def test_share_meta_follows_the_host_and_forwarded_proto(client, monkeypatch):
     LAN override, or an IP:port — and the scheme only comes from the proxy that terminated TLS."""
     monkeypatch.setenv("TRUST_PROXY", "1")
     response = client.get("/", headers={
-        "Host": "tirage-noel.alserv.org",
+        "Host": "tirage.example.org",
         "X-Forwarded-Proto": "https",
     })
     block = meta_block(response.text)
-    assert '<meta property="og:image" content="https://tirage-noel.alserv.org/static/og-image.png">' in block
-    assert '<meta property="og:url" content="https://tirage-noel.alserv.org/">' in block
+    assert '<meta property="og:image" content="https://tirage.example.org/static/og-image.png">' in block
+    assert '<meta property="og:url" content="https://tirage.example.org/">' in block
 
     # without TRUST_PROXY the proxy header is ignored: a directly exposed app must not claim https
     monkeypatch.setenv("TRUST_PROXY", "0")

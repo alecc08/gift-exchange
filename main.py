@@ -604,7 +604,7 @@ def _image_bytes_or_422(encoded: str) -> tuple[bytes, str]:
 # `PUBLIC_BASE_URL` wins when set, so a deployment that moves host moves one value, not two — the
 # day the CSP and the mail disagreed is the day the preview's art goes blank for no visible reason.
 KNOWN_PUBLIC_ORIGIN = (os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
-                       or "https://tirage-noel.alserv.org")
+                       or "https://tirage.example.org")
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",

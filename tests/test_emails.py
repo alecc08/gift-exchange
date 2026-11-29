@@ -73,7 +73,7 @@ class StubTransport:
 
 def configure_emails(monkeypatch):
     monkeypatch.setenv("RESEND_API_KEY", "re_test_key_not_real")
-    monkeypatch.setenv("RESEND_FROM", "Tirage de Noël <tirage-noel@alserv.org>")
+    monkeypatch.setenv("RESEND_FROM", "Tirage de Noël <tirage@example.org>")
 
 
 def roster(client):
@@ -802,7 +802,7 @@ def test_a_mail_that_would_point_at_the_server_itself_is_not_sent(client, monkey
 def test_public_base_url_wins_over_the_host_header(monkeypatch, client):
     """The operator's configured origin is the only one known reachable from outside."""
     configure_emails(monkeypatch)
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tirage-noel.alserv.org/")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tirage.example.org/")
     stub = StubTransport()
     monkeypatch.setattr(main, "send_email", stub)
     add(client, "Alec", "ADULT", "Chamberland", email="alec@exemple.ca")
@@ -810,8 +810,8 @@ def test_public_base_url_wins_over_the_host_header(monkeypatch, client):
     answer = client.post("http://127.0.0.1:8000/api/admin/emails", headers=ADMIN)
     assert answer.status_code == 200, "a configured origin makes even a loopback request mailable"
     mail = stub.sent[0]
-    assert "https://tirage-noel.alserv.org/?t=" in mail["html"], "the link came from the Host header"
-    assert "https://tirage-noel.alserv.org/static/email-gift.png" in mail["html"]
+    assert "https://tirage.example.org/?t=" in mail["html"], "the link came from the Host header"
+    assert "https://tirage.example.org/static/email-gift.png" in mail["html"]
     assert "127.0.0.1" not in mail["html"] and "127.0.0.1" not in mail["text"]
 
 
@@ -840,20 +840,20 @@ def test_the_preview_resolves_its_origin_like_a_send_does(monkeypatch, client):
     `127.0.0.1` links in the preview, which made the *art* look broken when the real problem was the
     base URL. Both the preview and the send now ask the same question.
     """
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tirage-noel.alserv.org")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://tirage.example.org")
     preview = client.post("http://127.0.0.1:8000/api/admin/emails/preview", headers=ADMIN,
                           json={"state": "ready", "language": "fr", "links": 3}).json()
-    assert "https://tirage-noel.alserv.org/?t=" in preview["html"]
-    assert "https://tirage-noel.alserv.org/static/email-gift.png" in preview["html"]
+    assert "https://tirage.example.org/?t=" in preview["html"]
+    assert "https://tirage.example.org/static/email-gift.png" in preview["html"]
     assert "127.0.0.1" not in preview["html"]
 
 
 def test_template_carries_the_site_art_over_absolute_urls():
     content = main.build_email("Aline", "Noël", "https://x.test/draw/t", "fr", "ready",
-                               assets_base="https://tirage-noel.alserv.org")
-    assert 'src="https://tirage-noel.alserv.org/static/email-flake.png"' in content["html"]
-    assert 'src="https://tirage-noel.alserv.org/static/email-gift-strip.png"' in content["html"]
-    assert 'src="https://tirage-noel.alserv.org/static/email-gift.png"' in content["html"]
+                               assets_base="https://tirage.example.org")
+    assert 'src="https://tirage.example.org/static/email-flake.png"' in content["html"]
+    assert 'src="https://tirage.example.org/static/email-gift-strip.png"' in content["html"]
+    assert 'src="https://tirage.example.org/static/email-gift.png"' in content["html"]
     # inline <svg> is stripped by Gmail; the art is always <img>-referenced, never inline
     assert "<svg" not in content["html"]
     bare = main.build_email("Aline", "Noël", "https://x.test/draw/t", "fr", "ready")
@@ -869,7 +869,7 @@ def test_the_mail_art_is_a_png_because_gmail_does_not_serve_svg():
     next time somebody "improves" the art by pointing at the vector file.
     """
     content = main.build_email("Aline", "Noël", "https://x.test/draw/t", "fr", "ready",
-                               assets_base="https://tirage-noel.alserv.org")
+                               assets_base="https://tirage.example.org")
     assert ".svg" not in content["html"], "the mail is pointing at vector art again"
     for name in ("email-flake", "email-gift", "email-gift-strip"):
         path = main.STATIC_DIR / f"{name}.png"
@@ -892,7 +892,7 @@ def test_the_email_has_no_animation_to_lose():
     never animated.
     """
     content = main.build_email("Aline", "Noël", "https://x.test/draw/t", "fr", "ready",
-                               assets_base="https://tirage-noel.alserv.org")
+                               assets_base="https://tirage.example.org")
     for forbidden in ("<style", "@keyframes", "animation"):
         assert forbidden not in content["html"], forbidden
     # `text-transform: uppercase` is a real style in this mail; `transform:` on its own is the
@@ -967,8 +967,8 @@ def test_the_subject_names_the_person_because_a_family_shares_one_inbox():
 
 def test_the_link_shape_the_mail_carries_is_the_shape_the_spa_reads():
     """The console's copy button and the email must agree — one builder, not two guesses."""
-    assert main.participant_link("https://tirage-noel.alserv.org", "abc") == \
-        "https://tirage-noel.alserv.org/?t=abc"
+    assert main.participant_link("https://tirage.example.org", "abc") == \
+        "https://tirage.example.org/?t=abc"
     # the SPA reads its token from the query string, so the two cannot drift apart silently
     assert "params.get('t')" in main.INDEX_HTML
     # The one builder the console uses. It encodes the token on the way into the URL — a uuid4 is
@@ -1057,7 +1057,7 @@ def test_send_email_posts_to_resend_with_the_headers_that_matter(monkeypatch):
     # Cloudflare answers 403/1010 to the default Python-urllib agent — this header is load-bearing.
     assert captured["headers"]["user-agent"] == main.EMAIL_USER_AGENT
     assert "Python-urllib" not in str(captured["headers"])
-    assert captured["body"]["from"] == "Tirage de Noël <tirage-noel@alserv.org>"
+    assert captured["body"]["from"] == "Tirage de Noël <tirage@example.org>"
     assert captured["body"]["headers"]["X-Entity-Ref-ID"] == "gift-exchange-1"
     assert captured["timeout"] == main.EMAIL_TIMEOUT
 
@@ -1119,7 +1119,7 @@ def household(**kwargs):
         [{"name": name, "link": f"https://x.test/?t={token}"} for name, token in
          (("Alec", "aaaa"), ("Gabrielle", "bbbb"), ("Hugo", "cccc"))][:kwargs.pop("count", 3)],
         "Pige Adultes", kwargs.get("language", "fr"), kwargs.get("state", "ready"),
-        assets_base="https://tirage-noel.alserv.org")
+        assets_base="https://tirage.example.org")
 
 
 def test_names_join_as_a_sentence_and_the_subject_stays_scannable():
@@ -1176,7 +1176,7 @@ def test_the_household_mail_works_in_english_too():
     language."""
     content = main.build_links_email(
         [{"name": "Alec", "link": "https://x.test/?t=a"}, {"name": "Gaby", "link": "https://x.test/?t=b"}],
-        "Office swap", "en", "ready", assets_base="https://tirage-noel.alserv.org")
+        "Office swap", "en", "ready", assets_base="https://tirage.example.org")
     assert content["subject"].startswith("Alec and Gaby")
     assert "Office swap" in content["subject"]
     assert "your link ·" not in content["subject"], "the singular subject was reused for two people"
