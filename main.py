@@ -2812,8 +2812,14 @@ def _mail_flags(conn: sqlite3.Connection, participant_ids: list[int]) -> dict[st
     return {"note": bool(row["note"]), "wishlist": bool(row["wishlist"])}
 
 
-def unsubscribe_page(token: str, state: dict[str, bool], language: str, note: str = "") -> str:
+def unsubscribe_page(token: str, state: dict[str, bool] | None, language: str,
+                     note: str = "") -> str:
     """The one page those mail links open: a sentence and two buttons, in the event's language.
+
+    `state=None` is the dead-link page: no link, nothing to switch. Rendering the two rows anyway — as
+    an earlier revision did, with an empty token — shows a relative "Notes des autres familles — Activé"
+    for a link that can change nothing, and points its buttons at `/notifications/?enable=0`, a route
+    that does not exist. The message is the whole page in that case.
 
     Server-rendered rather than a route inside the single-page app on purpose. The app's page needs a
     participant token to show anything, and this visitor arrived with a different, far weaker
@@ -2826,15 +2832,17 @@ def unsubscribe_page(token: str, state: dict[str, bool], language: str, note: st
     """
     copy = UNSUBSCRIBE_STRINGS[language if language in UNSUBSCRIBE_STRINGS else "fr"]
     rows = []
-    for kind in MAIL_KINDS:
-        on = state.get(kind, True)
-        action = f"{UNSUBSCRIBE_PATH}/{html.escape(token)}?enable={0 if on else 1}"
-        rows.append(
-            f'<li><span>{html.escape(copy[f"kind_{kind}"])} — '
-            f'{html.escape(copy["on"] if on else copy["off"])}</span>'
-            f'<form method="post" action="{action}">'
-            f'<button type="submit">{html.escape(copy["turn_off"] if on else copy["turn_on"])}</button>'
-            f'</form></li>')
+    if state is not None:
+        for kind in MAIL_KINDS:
+            on = state.get(kind, True)
+            action = f"{UNSUBSCRIBE_PATH}/{html.escape(token)}?enable={0 if on else 1}"
+            rows.append(
+                f'<li><span>{html.escape(copy[f"kind_{kind}"])} — '
+                f'{html.escape(copy["on"] if on else copy["off"])}</span>'
+                f'<form method="post" action="{action}">'
+                f'<button type="submit">{html.escape(copy["turn_off"] if on else copy["turn_on"])}</button>'
+                f'</form></li>')
+    switches = f'<ul>{"".join(rows)}</ul>' if rows else ""
     return f"""<!doctype html>
 <html lang="{language}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2858,7 +2866,7 @@ def unsubscribe_page(token: str, state: dict[str, bool], language: str, note: st
 <h1>{html.escape(copy["title"])}</h1>
 <p>{html.escape(copy["lead"])}</p>
 {f'<div class="note">{html.escape(note)}</div>' if note else ''}
-<ul>{''.join(rows)}</ul>
+{switches}
 <p class="foot">{html.escape(copy["foot"])}</p>
 </main></body></html>"""
 
@@ -3914,7 +3922,7 @@ def unsubscribe_form(request: Request, token: str,
     """
     target = _unsubscribe_target(conn, token)
     if target is None:
-        return HTMLResponse(unsubscribe_page("", {}, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
+        return HTMLResponse(unsubscribe_page("", None, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
                             status_code=200)
     flags = _mail_flags(conn, [person["id"] for person in target["people"]])
     return HTMLResponse(unsubscribe_page(token, flags, target["language"]))
@@ -3931,7 +3939,7 @@ def unsubscribe_set(request: Request, token: str, enable: int = 0,
     """
     target = _unsubscribe_target(conn, token)
     if target is None:
-        return HTMLResponse(unsubscribe_page("", {}, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
+        return HTMLResponse(unsubscribe_page("", None, "fr", UNSUBSCRIBE_STRINGS["fr"]["bad_link"]),
                             status_code=200)
     claim = target["claim"]
     column = "note_mail" if claim["kind"] == "note" else "wishlist_mail"

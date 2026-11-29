@@ -407,6 +407,8 @@ def test_the_link_page_asks_and_the_button_answers(client, monkeypatch):
     page = client.get(f"/notifications/{token}")
     assert page.status_code == 200
     assert "Notes des autres familles" in page.text and "Allumés" in page.text
+    assert page.text.count("<form") == 2, "the page that can change something must show both switches"
+    assert f'action="/notifications/{token}?enable=0"' in page.text
     flags = _flags(client, "bo@exemple.ca")
     assert flags == {"note": True, "wishlist": True}, "the GET changed something"
 
@@ -481,6 +483,16 @@ def test_a_forged_or_stale_link_changes_nothing(client, monkeypatch):
 
     page = client.post(f"/notifications/not-a-token?enable=0")
     assert page.status_code == 200 and "plus valide" in page.text
+
+    # The message is the whole page. Offered the two switches anyway, the page tells a relative their
+    # mails are "on" when nothing can be read or changed, and its buttons post to `/notifications/` with
+    # an empty token — a route that does not exist, so the one thing they tried would have failed.
+    for page in (client.get(f"/notifications/{forged}"),
+                 client.get(f"/notifications/not-a-token"),
+                 client.post(f"/notifications/not-a-token?enable=0")):
+        assert page.status_code == 200 and "plus valide" in page.text
+        assert "<form" not in page.text and "<button" not in page.text, "a dead link offered a button"
+        assert "/notifications/?" not in page.text, "a dead link pointed at a route that does not exist"
 
 
 def test_the_participant_page_carries_the_same_two_switches(client, monkeypatch):

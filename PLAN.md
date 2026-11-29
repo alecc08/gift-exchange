@@ -1622,7 +1622,9 @@ in a mail that gets forwarded, screenshotted and opened on a phone in a shop —
 own, a base64 body plus an HMAC under the draw's `mail_secret`, naming the people at one mailbox, the
 kind of mail, and an expiry (400 days, which outlives the season but not the year). It can change nothing
 except that switch, and forgery or an expired link renders "this link no longer works, nothing was
-changed" rather than applying what the payload claims. And the page only *asks*: the flip happens on a
+changed" — and renders *only* that, with no switches under it: a first version showed the two rows anyway
+with an empty token, so the page claimed the mails were on, offered buttons for a link that can change
+nothing, and pointed them at `/notifications/` (no token), which answers 405. And the page only *asks*: the flip happens on a
 `POST` to the same URL, because a mail client's link prefetcher or a security scanner follows GETs and
 must not be able to change a household's settings. The switch is per kind (`note_mail`, `wishlist_mail`)
 and per household — it is a mailbox that receives a mail, so it is a mailbox that stops receiving it — and
