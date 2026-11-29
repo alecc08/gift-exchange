@@ -168,6 +168,9 @@ backtracking/retry loop (`max_attempts = 20000`).
 * `POST /api/draw/{token}/images`: (Public via UUID — this participant's own wishlist only)
   * Body: `{"image": str}` — one image, base64 on the wire, raw bytes in the database. Format from
     magic bytes, at most `MAX_IMAGE_BYTES` (8 MB) per image and `MAX_IMAGES` (10) per person.
+  * The body is streamed and refused at `MAX_IMAGE_BODY_BYTES` (12 MB) *while it arrives*, so the
+    ceiling bounds what the server reads rather than what the client announced it would send; a
+    refusal closes the connection. A body that is not one image string is `422 IMAGE_NOT_SUPPORTED`.
   * Returns `{"status": "OK", "image": {"id": int, "content_type": str}, "images": [...]}`.
 * `GET /api/draw/{token}/images/{image_id}`: (Public via UUID)
   * The bytes of one photo — either the reader's own, or a photo of a person the reader was assigned
@@ -329,7 +332,7 @@ codes); the additions below only narrow what an attacker or a mistake can do.
 | Referrer leakage of `/?t=<uuid>` | `Referrer-Policy: no-referrer`, `<meta name="referrer" content="no-referrer">`, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and a CSP that pins the CDNs. |
 | CDN supply-chain XSS | CSP restricts scripts to `cdn.tailwindcss.com` / `cdn.jsdelivr.net` (Alpine compiles expressions, hence `unsafe-eval`), styles to the same origins plus inline (Tailwind Play + Alpine `:style` bindings), with `base-uri 'self'`, `form-action 'none'`, `object-src 'none'`. |
 | Unbounded text stored in the DB | Pydantic length caps: name 80, family group 60, wishlist 2000, event title 120, budget note 500. The frontend mirrors them with live counters so the user never hits a 422 blind. |
-| Wishlist photos (upload abuse, stored XSS, decompression bombs, cross-family reading) | Photos are accepted only on the participant's own route, at most 10 per person, one per request. The format is decided by magic bytes (PNG/JPEG/GIF/WebP — never SVG or anything that could carry script), the base64 is decoded strictly, and the declared pixels are checked (≤ 40 MP, ≤ 30 000 per side) before the bytes are stored, so a 64 KB file that would decode to 12 GB is refused. Bodies are capped at 8 MB per image (12 MB on the wire for that one route; every other route keeps the 16 KB ceiling). The bytes are stored as a BLOB and served by a route that re-checkes the pairing on every request with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`; the console sees `image_count` and has no route to the bytes. On display the wishlist text is escaped before any markup is added, so a `<script>` typed by a relative stays text. |
+| Wishlist photos (upload abuse, stored XSS, decompression bombs, cross-family reading) | Photos are accepted only on the participant's own route, at most 10 per person, one per request. The format is decided by magic bytes (PNG/JPEG/GIF/WebP — never SVG or anything that could carry script), the base64 is decoded strictly, and the declared pixels are checked (≤ 40 MP, ≤ 30 000 per side) before the bytes are stored, so a 64 KB file that would decode to 12 GB is refused. Bodies are capped at 8 MB per image (12 MB on the wire for that one route, refused **while the bytes arrive** — the read stops at the ceiling and the answer closes the connection — rather than by buffering whatever was sent and measuring it; every other route keeps the 16 KB ceiling). The bytes are stored as a BLOB and served by a route that re-checkes the pairing on every request with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`; the console sees `image_count` and has no route to the bytes. On display the wishlist text is escaped before any markup is added, so a `<script>` typed by a relative stays text. |
 | Two concurrent draws / torn write | Draws and resets are serialised by a process lock and each runs inside one SQLite transaction; a rejected draw writes nothing. |
 | Accidentally re-drawing a locked event (invalidating links people already opened) | `POST /api/admin/draw` on a locked event → **409** ("reset first"), and the organizer must confirm the lock in the UI. |
 | Blind debugging | Requests are logged (method, path, status, latency, client IP, bucket) and login/draw/reset/logout events are logged without secrets. Client IP only honours `X-Forwarded-For` when `TRUST_PROXY=1` (behind Traefik). |
@@ -353,7 +356,7 @@ untouched; everything below is additive and lives in `static/index.html` plus `G
 | Rules | Live "total gifts to prepare" row per target group; Save disabled until something actually changed (`rulesDirty` chip); character counters on title/budget; quota `max` read from the server. |
 | Feasibility | The engine's necessary conditions are mirrored client-side (`warnings`), so an impossible quota is explained **before** the draw is attempted, and "Generate" is blocked with "Régle les alertes en haut avant". The server still validates independently. |
 | Draw | `confirm()` before locking (states the gift count and that it locks the rules), `409` handled as "already locked", and the locked panel counts opened links (`3/10 lien(s) ouvert(s)`). |
-| Roster | Family-group `datalist` + clickable household filter chips with counts; per-row "{n} cadeau(s) à acheter" / "tire pas de cadeau"; wishlist preview truncated with `title`; relative "Consulté · il y a 5 minutes" (`fr-CA`, full timestamp in `title`); empty-roster guidance; **Copy all links** (name, role, household, URL) with a fallback for insecure origins. |
+| Roster | Family-group `datalist` + clickable household filter chips with counts; per-row "{n} cadeau(s) à acheter" / "tire pas de cadeau"; wishlist preview truncated with `title`; relative "Consulté · il y a 5 minutes" (`fr-CA`, full timestamp in `title`); empty-roster guidance; **Copy all links** (name, role, household, URL) with a fallback for insecure origins; per-row **Voir sa page**, which opens that person's own link in a new tab (`rel="noopener"`) so the organizer reads their own instructions as that person sees them. |
 | Participant | PENDING page checks again automatically (25 s) and offers a manual "Vérifier encore"; a toast announces the switch to READY; the reveal is remembered per link in `sessionStorage` so a refresh doesn't replay the surprise; "Copier ma liste"; wishlist autosave (1.2 s debounce) with a "Pas enregistré" chip and Ctrl/⌘+Enter to save now. |
 | Limits | `GET /api/limits` publishes the Pydantic caps; the SPA binds `maxlength` and counters to them, and surfaces `default_password: true` as a visible organizer warning. |
 | Auth UX | The browser keeps the **session token** (`sessionStorage.ge_admin_token`) rather than the password; a `401` anywhere clears it and drops back to the gate with an "expired" toast. |
@@ -1475,3 +1478,50 @@ holds the two email rows at 390 and 360 px. A separate local run pointed `RESEND
 127.0.0.1 and clicked the real button: confirm dialog with the real numbers, one envelope to the shared
 mailbox carrying exactly the two relatives being reminded, the address-less one named as not sent, and
 the counters moving when a relative finally wrote their ideas.
+
+## What an upload costs, and the organizer's shortcut (addendum, 2026-11-28)
+
+**The ceiling was real and in the wrong place.** Photos arrived with a 12 MB wire ceiling on their one
+route, and that ceiling was enforced by reading the body and comparing its length afterwards — so the
+memory was spent first and judged second. A `Content-Length` header let the middleware answer early, but
+chunked requests send none, and the middleware's 413 also fires *before* the route's rate limiter, so a
+flood of oversized garbage was free. Measured on this code: one 40 MB chunked `POST` to
+`/api/draw/<token>/images`, with a token that does not exist, took uvicorn from 47 MB to 89 MB of RSS
+before it answered, and the allocator kept the pages.
+
+**So the ceiling moved to the arrival.** The route now streams its own body (`read_body_capped`, used by
+`image_upload_body`) and refuses at the ceiling while the bytes are still coming; the middleware keeps
+its cheap `Content-Length` check and its 16 kB buffer for every *other* route, where a body is known-small
+and buffering is the honest thing. Two details are what make the bound a bound rather than an estimate,
+and both are pinned by tests because neither is visible from a status code:
+
+* **The refusal closes the connection.** Stopping the read leaves the client pushing and uvicorn still
+  draining the socket into its own request buffer — 41 MB of RSS for a 40 MB upload, measured, against
+  13 MB when the 413 says `Connection: close`.
+* **The limiter comes first.** FastAPI resolves a route's `dependencies=` before the ones written in its
+  signature, so `enforce_draw_limit` has been charged before the first byte is read. Four oversized
+  uploads from one client are `413, 413, 429, 429`; the test asserts that exact sequence, because a
+  future refactor that moves the check back into a middleware would make it invisible.
+
+**What it costs now, measured.** A 40 MB hostile upload: +13 MB peak, all of it the ceiling, and the
+process returns toward its resting size. A real 7.4 MB photo posted chunked: accepted, peak about +65 MB
+of transient copies (wire bytes, parsed string, decoded bytes, the SQLite bind), and **RSS comes back** —
+48 MB after, against 105 MB and never returning when the middleware buffered it. Six such uploads at
+once: 283 MB peak. That last number is the one that sizes the container (512 MB on the homelab), and it
+is written down where the limit is set rather than discovered during the event.
+
+**The body shape stopped being Pydantic's, so the checks became ours.** Dropping the request model means
+`{"image": ...}` is validated by `_image_field_or_422`: the same three rejections plus "not JSON at all",
+each answered with the one `IMAGE_NOT_SUPPORTED` sentence the relative can act on. A client that stops
+sending halfway (two bars of WiFi, a tab closed) used to end as a 500 with a `ClientDisconnect`
+traceback about an unremarkable connection drop; it is now `400 UPLOAD_INTERRUPTED` and the page says the
+upload was cut off rather than implying the photo was at fault.
+
+**One click to see what a relative sees.** Every roster row already carried that person's token, and the
+console has always been able to copy the link and paste it into a browser. What was missing was the link
+itself on the row, so the organizer had to leave the page they were working on to check their own
+instructions. Each row now opens it in a new tab (`rel="noopener"`: the opened page must not be able to
+reach back into the console that holds every link in the family), built by the same `participantUrl()`
+the copy button and the mail use. Stated plainly because it is the kind of change that gets misread as a
+privilege: this adds no access. The console is still pairing-blind and still has no route to a photo; the
+page that opens belongs to a link the organizer already owns.

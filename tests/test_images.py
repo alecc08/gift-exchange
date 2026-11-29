@@ -19,6 +19,7 @@ Byte-exact round trips matter as much as the rejections: a photo that comes back
 corrupted memory, and a wishlist that comes back trimmed is a corrupted sentence.
 """
 
+import asyncio
 import base64
 import sqlite3
 import struct
@@ -26,6 +27,7 @@ from pathlib import Path
 
 import pytest
 from conftest import ADMIN, PASSWORD, add, set_config
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import main
@@ -278,8 +280,9 @@ def test_a_webp_naming_its_maximum_canvas_is_refused(client):
 def test_the_wire_ceiling_refuses_a_huge_body_before_the_handler_runs(client, monkeypatch):
     """The upload route gets its own, larger body ceiling — and it is still a ceiling.
 
-    Checked on Content-Length, so a huge upload is answered with a 413 without the body being read
-    into the process, and without base64 being decoded.
+    The client announced the length here, so the answer comes without the body being read at all; a
+    client that does not announce one is refused by the next test instead. Either way nothing is
+    base64-decoded and no participant is looked up to answer.
     """
     monkeypatch.setattr(main, "MAX_IMAGE_BODY_BYTES", 2_000)
     person = add(client, "Nicole", "ADULT", "Ouellet")
@@ -791,3 +794,141 @@ def test_concurrent_photo_reads_keep_their_own_database_connection(client):
 
     flat = [status for run in statuses for status in run]
     assert all(status == 200 for status in flat), f"photo reads refused each other: {flat}"
+
+
+# --------------------------------------------------------------------------- #
+# The wire: what a request body costs before anybody has answered
+# --------------------------------------------------------------------------- #
+
+# The photo route is the one place in this app where the size of a request is chosen by a stranger,
+# so the ceiling on it has to bound what the server *looks at*, not what the client says it will send.
+# A status code cannot tell those two designs apart, which is why these tests count bytes read.
+
+
+def test_the_ceiling_stops_the_read_at_the_ceiling_and_not_after_the_body():
+    """A chunked upload sends no Content-Length, so the read itself has to be the ceiling.
+
+    What is asserted is how many pieces the server took from a body it was about to refuse: the fake
+    connection below has 8 MB ready to hand over and hands over four 64 kB ones. Buffering a body in
+    order to measure it is what made the ceiling expensive — measured on this app, one 40 MB chunked
+    POST to the photo route took uvicorn from 47 MB to 89 MB of RSS before it answered 413, and the
+    allocator kept those pages afterwards: the memory of an upload nobody was ever going to store.
+    """
+    from starlette.requests import Request
+
+    handed_over = 0
+
+    async def receive():
+        nonlocal handed_over
+        handed_over += 1
+        return {"type": "http.request", "body": b"x" * 65_536, "more_body": True}
+
+    scope = {"type": "http", "method": "POST", "headers": [], "scheme": "http",
+             "path": "/api/draw/x/images", "raw_path": b"/api/draw/x/images",
+             "query_string": b"", "http_version": "1.1", "server": ("127.0.0.1", 80),
+             "client": ("127.0.0.1", 50_000), "root_path": ""}
+    request = Request(scope, receive)
+
+    async def read():
+        return await main.read_body_capped(request, 200_000)
+
+    with pytest.raises(main.HTTPException) as refused:
+        asyncio.run(read())
+    assert refused.value.status_code == 413
+    assert refused.value.detail == main.TOO_LARGE
+    # 3 chunks is 196 kB, still under 200 kB; the fourth is what crosses it. 8 MB was on offer.
+    assert handed_over == 4, f"read {handed_over * 64} kB of a body it refused at 200 kB"
+
+
+def test_an_oversized_upload_is_charged_to_the_link_budget_like_any_other_request(client, monkeypatch):
+    """The refusal happens inside the route, after the limiter — not in a middleware in front of it.
+
+    A middleware that answers the 413 answers it for free, forever, to whoever asks, because nothing
+    was counted before it spoke. FastAPI resolves a route's `dependencies=` before the ones written in
+    its signature, so `enforce_draw_limit` has already taken its hit when the first body byte is read.
+    Pinned because that ordering is a framework detail nobody would think to check twice, and losing it
+    quietly turns the ceiling into a free flood.
+    """
+    import httpx
+
+    monkeypatch.setattr(main, "DRAW_LIMIT", 2)
+    monkeypatch.setattr(main, "MAX_IMAGE_BODY_BYTES", 1_000)
+    main.LIMITER.reset("draw", "127.0.0.1")
+
+    async def flood():
+        async def chunks():                      # a generator body: no Content-Length is sent
+            for _ in range(80):
+                yield b"y" * 65_536
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as bag:
+            answers = [await bag.post("/api/draw/00000000-0000-4000-8000-000000000000/images",
+                                      content=chunks()) for _ in range(4)]
+        return [answer.status_code for answer in answers]
+
+    assert asyncio.run(flood()) == [413, 413, 429, 429], "the size refusal was free"
+
+
+def test_refusing_a_huge_body_also_hangs_up(client, monkeypatch):
+    """Stopping at the ceiling only bounds this code; the socket is somebody else's problem.
+
+    A server that answers 413 and stays open for keep-alive keeps pulling the rest of the upload into
+    its own request buffer, so the ceiling becomes an estimate. Measured on this app: 41 MB of RSS for
+    a 40 MB upload answered 413 with the connection left open, against 13 MB with the answer closing it.
+    """
+    monkeypatch.setattr(main, "MAX_IMAGE_BODY_BYTES", 1_000)
+    person = add(client, "Gisèle", "ADULT", "Ouellet")
+    refused = upload(client, person["token"], photo("gift.png"))
+    assert refused.status_code == 413
+    assert refused.headers.get("connection") == "close"
+
+
+@pytest.mark.parametrize("raw", [b"", b"ceci n'est pas du json", b"[]", b'{"wishlist": "rien"}',
+                                 b'{"image": ""}', b'{"image": "   "}', b'{"image": 42}',
+                                 b'{"image": null}', b'{"image": "ok", "extra": [1, 2]}'])
+def test_a_body_that_is_not_one_photo_is_refused_as_a_photo(client, raw):
+    """The body of an upload is read by this app, not by a request model, so the check is ours to write.
+
+    The answer is the one the app already gives for a file that is not a picture: the relative has one
+    thing to do about either mistake — send the photo again — and the difference between "malformed
+    JSON" and "not a PNG" is not something a phone can act on. FastAPI used to produce its own
+    field-by-field 422 here; a regression to that shape, or to a 500 on `json.loads`, fails this.
+    """
+    person = add(client, "Roger", "ADULT", "Roy")
+    response = client.post(f"/api/draw/{person['token']}/images", content=raw,
+                           headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == main.IMAGE_NOT_SUPPORTED
+    assert own_images(client, person["token"]) == []
+
+
+def test_an_upload_the_phone_stops_sending_halfway_is_answered_with_a_reason():
+    """Two bars of WiFi and a tab closed mid-send are ordinary, and should not cost a traceback.
+
+    Starlette turns a dead connection into `ClientDisconnect` inside the stream. Left alone it escapes
+    the endpoint as a 500 with a stack about somebody's unremarkable connection drop, and the relative
+    sees the generic failure. Named instead, so the page can say "the upload was cut off".
+    """
+    from starlette.requests import Request
+
+    calls = 0
+
+    async def receive():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "http.request", "body": b'{"image": "aGVsbG8', "more_body": True}
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "method": "POST", "headers": [], "scheme": "http",
+             "path": "/api/draw/x/images", "raw_path": b"/api/draw/x/images",
+             "query_string": b"", "http_version": "1.1", "server": ("127.0.0.1", 80),
+             "client": ("127.0.0.1", 50_000), "root_path": ""}
+
+    async def read():
+        return await main.read_body_capped(Request(scope, receive), 1_000_000)
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(read())
+    assert refused.value.status_code == 400
+    assert refused.value.detail == main.UPLOAD_INTERRUPTED
