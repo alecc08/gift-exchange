@@ -218,7 +218,8 @@ def test_the_frontend_still_understands_the_servers_own_error_text():
               # The photo refusals. The upload widget turns each of these into a sentence about the
               # file the person is holding, so the server's wording is load-bearing here too.
               main.IMAGE_TOO_MANY, main.IMAGE_TOO_LARGE_PIXELS, main.IMAGE_TOO_LARGE,
-              main.IMAGE_NOT_SUPPORTED, main.IMAGE_NOT_FOUND, main.TOO_LARGE)
+              main.IMAGE_NOT_SUPPORTED, main.IMAGE_NOT_FOUND, main.TOO_LARGE,
+              main.UPLOAD_INTERRUPTED)
     dead = [fragment for fragment in fragments if not any(fragment in text for text in server)]
     assert not dead, f"matchers that can never fire again: {dead}"
     untranslated = [text for text in server if not any(fragment in text for fragment in fragments)]

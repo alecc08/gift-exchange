@@ -496,3 +496,48 @@ def test_a_phone_sees_the_same_album_without_a_wider_page(scene, browser):
     assert overflow <= 1, f"the photos push the page {overflow} px past a phone's width"
     still(page, "35-photos-phone.png")
     page.context.close()
+
+
+def test_the_console_opens_a_persons_page_the_way_they_see_it(scene, browser):
+    """The organizer's shortcut, checked by opening it: the row links to that person's own page.
+
+    What matters is not that a tab opens but what is in it. It is Mario's link, so it shows Mario his
+    ideas and his photos — the same screen he sees, which is the screen the organizer cannot otherwise
+    predict when they write the instructions. And `window.opener` is null in the new tab: the console
+    holds every link in the family, so the page it opens must not be able to reach back into it.
+    """
+    base, people = scene["base"], scene["people"]
+    page = browser.new_context(viewport={"width": 1440, "height": 950}, locale="fr-CA").new_page()
+    page.goto(f"{base}/admin", wait_until="networkidle")
+    page.wait_for_selector("#pw")
+    page.fill("#pw", PASSWORD)
+    page.press("#pw", "Enter")
+    page.wait_for_selector("#draw-cards article")
+    page.locator("#draw-cards article").first.get_by_role("button", name="Ouvrir").click()
+    page.locator("h2", has_text="Les participants").scroll_into_view_if_needed()
+
+    row = page.locator("tr.part", has_text="Mario")
+    link = row.get_by_role("link", name="Voir sa page")
+    href = link.get_attribute("href")
+    assert href == f"{base}/?t={people['Mario']['token']}", f"the row links somewhere else: {href}"
+
+    with page.expect_popup() as opened:
+        link.click()
+    theirs = opened.value
+    theirs.wait_for_selector("#reveal-btn")
+    assert theirs.evaluate("window.opener") is None, "the opened tab can reach the console back"
+    theirs.click("#reveal-btn")
+    theirs.wait_for_selector("#own-photos .shot img")
+
+    box = theirs.locator("textarea#my-wishlist")
+    assert people["Mario"]["wishlist"][:40] in box.input_value(), "their own list is not in their own box"
+    painted = theirs.evaluate(
+        """() => [...document.querySelectorAll('#own-photos .shot img')]
+               .filter(image => image.complete && image.naturalWidth > 0).length""")
+    assert painted == len(PHOTOS), f"their own album is not there: {painted} of {len(PHOTOS)}"
+    # The reveal animates the cards in; a still taken during it is a page half-faded.
+    theirs.locator("#own-photos").scroll_into_view_if_needed()
+    theirs.wait_for_timeout(900)
+    still(theirs, "36-console-opened-their-page.png")
+    still(page, "36b-console-open-link.png")
+    page.context.close()

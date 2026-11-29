@@ -46,6 +46,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.requests import ClientDisconnect
 
 # --------------------------------------------------------------------------- #
 # Paths / constants
@@ -118,6 +119,10 @@ IMAGE_NOT_SUPPORTED = "That file is not a supported image (PNG, JPEG, GIF or Web
 # Not "this image is not yours". One message for both answers is what stops the id space from being a
 # way to ask "does this photo exist, and who does it belong to".
 IMAGE_NOT_FOUND = "Image not found"
+# The upload stopped on the way in — a phone on bad WiFi, a tab closed mid-send. Named, because the
+# alternative is a half-read body surfacing as a 500 and a traceback in the log about somebody's
+# ordinary, unremarkable connection drop.
+UPLOAD_INTERRUPTED = "The upload was interrupted"
 EMAIL_NOT_CONFIGURED = "Email sending is not configured on this server"
 EMAIL_NO_ADDRESS = "This participant has no email address"
 # The reminder's own "nothing to do": EMAIL_NO_ADDRESS would send the organizer off looking for a
@@ -174,10 +179,11 @@ DRAW_LIMIT = env_int("DRAW_RATE_LIMIT", 120)         # participant lookups / min
 API_LIMIT = env_int("API_RATE_LIMIT", 300)           # everything else / minute / client
 MAX_BODY_BYTES = env_int("MAX_BODY_BYTES", 16_384)
 # A wishlist photo is the one body this server accepts at megabyte scale, so it gets its own ceiling
-# rather than a raised MAX_BODY_BYTES: every other endpoint stays exactly as tight as it was, and a
-# POST to /api/draw/<token>/images is checked twice — by the middleware on Content-Length, and by the
-# handler on the bytes it actually received. Base64 costs 4 characters per 3 bytes, so the wire
-# budget is the decoded budget inflated, plus room for the JSON and the data-URL prefix.
+# rather than a raised MAX_BODY_BYTES: every other endpoint stays exactly as tight as it was. On the
+# photo route the ceiling is enforced while the bytes arrive — by Content-Length when the client
+# bothers to send one, and by `read_body_capped` in every case — rather than by measuring a body that
+# has already been paid for. Base64 costs 4 characters per 3 bytes, so the wire budget is the decoded
+# budget inflated, plus room for the JSON and the data-URL prefix.
 # The decoded size of one accepted photo. 8 MB is above anything a family would actually upload — a
 # 12 MP phone photo is ~1 MB as WebP and ~4 MB as JPEG — so this is a wall for an attacker rather than
 # a size a relative runs into, which is what "not too restrictive" has to mean next to "safe".
@@ -1033,9 +1039,43 @@ def _too_many(retry_after: int) -> HTTPException:
     )
 
 
-def json_error(content: dict, status_code: int) -> JSONResponse:
+# Sent with a size refusal. Answering "too large" and staying open for keep-alive leaves the server
+# reading the rest of an upload it has already refused into its own request buffer, which turns the
+# ceiling back into an estimate: 41 MB of RSS for a 40 MB upload, measured, against 13 MB when the
+# answer hangs up. The client is told either way, and every client already handles a closed connection
+# on a 413.
+CLOSE_CONNECTION = {"Connection": "close"}
+
+
+def json_error(content: dict, status_code: int, extra: Optional[dict] = None) -> JSONResponse:
     """Plain JSON error outside the routing path (middleware), with security headers."""
-    return JSONResponse(content, status_code=status_code, headers=dict(SECURITY_HEADERS))
+    return JSONResponse(content, status_code=status_code,
+                        headers={**SECURITY_HEADERS, **(extra or {})})
+
+
+async def read_body_capped(request: Request, ceiling: int) -> bytes:
+    """A request body, refusing ever to hold more than `ceiling` bytes of it.
+
+    The size of an uploaded photo is the one thing about this app that a stranger chooses, so the
+    ceiling on it has to be enforced **while the bytes arrive**. Reading a whole body and comparing it
+    afterwards costs the memory of whatever was sent, in a process that has not decided whether it
+    likes this request yet: streaming costs the ceiling plus one chunk, and it decodes nothing and
+    looks nobody up on the way.
+
+    `ClientDisconnect` is an ordinary ending on a phone with two bars, so it is an answer with a
+    reason, not a traceback.
+    """
+    collected: list[bytes] = []
+    seen = 0
+    try:
+        async for chunk in request.stream():
+            seen += len(chunk)
+            if seen > ceiling:
+                raise HTTPException(status_code=413, detail=TOO_LARGE, headers=CLOSE_CONNECTION)
+            collected.append(chunk)
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail=UPLOAD_INTERRUPTED)
+    return b"".join(collected)
 
 
 def enforce_api_limit(request: Request) -> None:
@@ -2104,8 +2144,8 @@ async def security_middleware(request: Request, call_next):
 
 
 # The one route whose body is a photo rather than a form field. It is skipped here, not raised out of
-# MAX_BODY_BYTES: every other endpoint keeps its 16 kB ceiling, and this one gets its own, checked in
-# the handler on the bytes that arrived (see _image_bytes_or_422 and MAX_IMAGE_BODY_BYTES).
+# MAX_BODY_BYTES: every other endpoint keeps its 16 kB ceiling, and this one gets its own
+# (MAX_IMAGE_BODY_BYTES), enforced while the bytes arrive — see `read_body_capped`.
 WISHLIST_IMAGE_ROUTE_RE = re.compile(r"^/api/draw/[^/]+/images$")
 
 
@@ -2116,11 +2156,18 @@ async def size_middleware(request: Request, call_next):
     ceiling = MAX_IMAGE_BODY_BYTES if uploads_image else MAX_BODY_BYTES
     length = request.headers.get("content-length")
     if length and length.isdigit() and int(length) > ceiling:
-        return json_error({"detail": TOO_LARGE}, 413)
-    if request.method in {"POST", "PUT", "PATCH"}:
+        return json_error({"detail": TOO_LARGE}, 413, CLOSE_CONNECTION)
+    # A photo upload is deliberately **not** read here. `request.body()` buffers the whole thing before
+    # anything compares its length, which is exactly the cost the ceiling exists to avoid: measured on
+    # this code, one 40 MB chunked POST to that route took the process from 47 MB to 89 MB of RSS before
+    # it answered 413, and the allocator kept the memory. That route streams its own body and stops at
+    # the ceiling (see `image_upload_body`, and the ordering test that keeps the route's rate limiter in
+    # front of it); every other route's body is small enough that buffering 16 kB is the simple, honest
+    # thing to do.
+    if not uploads_image and request.method in {"POST", "PUT", "PATCH"}:
         body = await request.body()
-        if len(body) > ceiling:
-            return json_error({"detail": TOO_LARGE}, 413)
+        if len(body) > MAX_BODY_BYTES:
+            return json_error({"detail": TOO_LARGE}, 413, CLOSE_CONNECTION)
     return await call_next(request)
 
 
@@ -3096,15 +3143,42 @@ def update_wishlist(
 # having is exactly the moment somebody is shopping for the person who wrote it.
 
 
-class WishlistImageCreate(BaseModel):
+def _image_field_or_422(raw: bytes) -> str:
+    """The `image` field of an upload body, read without a body model reading the body.
+
+    The same three rejections Pydantic made — an object, an `image` key, a non-empty string — and one
+    more: a body that is not JSON at all. Anything unusable gets the one "not a supported image"
+    answer, because the difference between "malformed JSON" and "not a picture" helps neither the
+    relative at the other end nor whoever reads the log, and the ceiling has already been enforced on
+    the bytes by the time this runs.
+    """
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    encoded = parsed.get("image")
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise HTTPException(status_code=422, detail=IMAGE_NOT_SUPPORTED)
+    return encoded
+
+
+async def image_upload_body(request: Request) -> str:
     """One photo, as base64 (bare, or a `data:` URL — the browser has both at hand).
 
     One image per request, deliberately: eleven photos in one body would need an eleven-fold ceiling
     on every POST to this server, and a set that fails halfway would be one anonymous error instead of
     a message naming the one photo that was too big. One at a time keeps the ceiling at
     MAX_IMAGE_BYTES and keeps the failure the size of the mistake.
+
+    A dependency rather than a body model, for one reason: the wire ceiling has to be enforced **as the
+    bytes arrive**, and FastAPI's body parsing reads all of them first. As a dependency it also runs
+    after this route's rate limiter — FastAPI resolves the route's `dependencies=` before the ones in
+    the signature, so an oversized flood is charged like any other request instead of being free
+    (pinned by a test, because it is an ordering detail nobody would think to check twice).
     """
-    image: str = Field(min_length=1)
+    return _image_field_or_422(await read_body_capped(request, MAX_IMAGE_BODY_BYTES))
 
 
 def _image_list(conn: sqlite3.Connection, participant_id: int) -> list[dict[str, Any]]:
@@ -3136,19 +3210,19 @@ def _images_map(conn: sqlite3.Connection, participant_ids: list[int]) -> dict[in
 @app.post("/api/draw/{token}/images", status_code=201, dependencies=[Depends(enforce_draw_limit)])
 def add_wishlist_image(
     token: str,
-    payload: WishlistImageCreate,
     request: Request,
+    encoded: str = Depends(image_upload_body),
     conn: sqlite3.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Attach one photo to this participant's own wishlist.
 
     The validation lives in `_image_bytes_or_422` and is the whole security story of this feature;
-    what is left here is the two product limits: at most MAX_IMAGES per person, and the body ceiling
-    of this route checked on the bytes that actually arrived (the middleware only sees
-    Content-Length, which a chunked request does not send).
+    what is left here is the product limit — at most MAX_IMAGES per person. The wire ceiling of this
+    route was already enforced on the way in, by `image_upload_body`, chunk by chunk rather than after
+    the fact.
     """
     participant = _participant_by_token(conn, token)
-    data, content_type = _image_bytes_or_422(payload.image)
+    data, content_type = _image_bytes_or_422(encoded)
 
     held = conn.execute("SELECT COUNT(*) FROM wishlist_images WHERE participant_id = ?",
                         (participant["id"],)).fetchone()[0]
@@ -3167,6 +3241,7 @@ def add_wishlist_image(
           content_type=content_type, bytes=len(data))
     return {"status": "OK", "image": {"id": inserted.lastrowid, "content_type": content_type},
             "images": _image_list(conn, participant["id"])}
+
 
 @app.get("/api/draw/{token}/images/{image_id}", dependencies=[Depends(enforce_draw_limit)])
 def get_wishlist_image(

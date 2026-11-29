@@ -28,8 +28,8 @@ COMPONENT_METHODS = ("formatDate", "relative", "locale", "t", "toast", "drawsOf"
                      # them bare, and a typo inside the component is a silent ReferenceError.
                      "wishlistHtml", "linkify", "escapeHtml", "anchor", "mailto", "safeHref",
                      "linkLabel", "hostCandidate", "shotUrl", "pickPhotos", "onPhotosPicked",
-                     "uploadPhoto", "rejectReason", "readAsDataUrl", "readImageSize", "removeShot",
-                     "openShot", "closeShot")
+                     "uploadPhoto", "fileReason", "pixelReason", "refusePhoto", "readAsDataUrl",
+                     "readImageSize", "removeShot", "openShot", "closeShot")
 CALL_RE = re.compile(r"([\w$]*)\s*\(")
 API_CALL_RE = re.compile(r"this\.api\((`[^`]*`|'[^']*')")
 # Not draw-scoped by design: the list of draws, and the two calls that happen before a draw exists.
@@ -179,3 +179,24 @@ def test_the_limits_the_page_mirrors_are_the_servers():
     server = set(main.limits())
     assert server <= mirrored, f"the page has no fallback for {sorted(server - mirrored)}"
     assert {"max_images", "max_image_bytes", "max_pixels", "max_side", "image_types"} <= server
+
+
+def test_the_console_links_to_each_persons_own_page():
+    """The organizer can open what a relative sees, from the row they are already looking at.
+
+    Two things are asserted because both broke elsewhere in this app's history. The href comes from
+    `participantUrl`, the same builder the copy button and the mailed link use: a second place that
+    assembles `?t=` is a second thing that can drift away from the link the family was sent. And the
+    tab is opened `rel="noopener"`, which is not decoration — a `target="_blank"` page can reach back
+    through `window.opener` into the console that opened it, and that console holds every link in the
+    family.
+    """
+    link = re.search(r'<a [^>]*?:href="participantUrl\(p\)"[^>]*>', main.INDEX_HTML, re.DOTALL)
+    assert link, "the roster has lost its link to a participant's own page"
+    tag = link.group(0)
+    assert 'target="_blank"' in tag, "the page would replace the console the organizer is working in"
+    assert 'rel="noopener"' in tag, "the opened tab could reach back into the console"
+    js, _ = app_script()
+    builder = re.search(r"participantUrl\(person\) \{(.*?)\n    \},", js, re.DOTALL)
+    assert builder and "encodeURIComponent(person.token)" in builder.group(1), \
+        "the token goes into a URL: it has to be encoded where it is built"
